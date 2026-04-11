@@ -18,6 +18,8 @@ from isaaclab.utils.math import quat_from_angle_axis
 from isaaclab.assets import RigidObject
 from isaaclab.sensors.ray_caster import RayCaster, RayCasterCfg, MultiMeshRayCasterCfg
 from isaaclab.sensors.ray_caster.patterns.patterns_cfg import LidarPatternCfg
+from .Proceso_lidar_poinnet import pointnet_process
+from .pointnet import PointNetSegHead
 
 
 from .nbv_ppo_env_cfg import NbvPpoEnvCfg
@@ -28,9 +30,24 @@ class NbvPpoEnv(DirectRLEnv):
 
     def __init__(self, cfg: NbvPpoEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
+        self.num_classes = 7       # Según tu notebook
+        self.device = "cuda"
+        self.seg_model = PointNetSegHead(
+            num_points=self.num_points_lidar, 
+            m=self.num_classes
+        ).to(self.device)
+        
+        # 2. Cargar tus pesos (.pth)
+        try:
+            # Asegúrate de que el path sea el correcto
+            pesos = torch.load("tu_modelo_entrenado.pth", map_location=self.device)
+            self.seg_model.load_state_dict(pesos)
+            self.seg_model.eval()
+            print("¡ÉXITO! Pesos de PointNet cargados.")
+        except Exception as e:
+            print(f"ERROR cargando pesos: {e}")
         
         # Buscar el índice del joint
-        self.wrist_idx, _ = self.robot.find_joints("Wrist_Pitch")
         self.motor_idxs, _ = self.robot.find_joints(".*")
         # Buffers para acciones y metas
         self.target_pos = self.robot.data.default_joint_pos.clone()
@@ -96,6 +113,31 @@ class NbvPpoEnv(DirectRLEnv):
 
     def _get_observations(self) -> dict:
         obs = self.robot.data.joint_pos[:, self.motor_idxs]
+
+        # 2. Datos del sensor
+        lidar_pts_colission = self.lidar.data.ray_hits_w # [num_envs, 144, 3] (o similar)
+        orientation_lidar = self.lidar.data.quat_w       # [num_envs, 4]
+        
+        # 🚨 EL FILTRO SALVAVIDAS 🚨
+        # Reemplaza cualquier NaN con 0.0, los infinitos positivos con 10.0 (o tu límite) 
+        # y los infinitos negativos con -10.0
+        lidar_pts_colission = torch.nan_to_num(lidar_pts_colission, nan=0.0, posinf=10.0, neginf=-10.0)
+        
+        # (Opcional, pero recomendado): Asegurarse de que los valores no sean estúpidamente grandes
+        lidar_pts_colission = torch.clamp(lidar_pts_colission, min=-10.0, max=10.0) / 10.0  # Normalizamos a un rango razonable, ajusta el divisor según tu caso
+
+        # Ahora sí, aplanamos y concatenamos de forma segura
+        lidar_pts_flat = lidar_pts_colission.view(self.num_envs, -1) 
+        orientation_flat = orientation_lidar.view(self.num_envs, -1) 
+        
+        obs = torch.cat([obs, orientation_flat, lidar_pts_flat], dim=-1)
+        
+        # 4. Unir todo en un solo tensor de tamaño [num_envs, 448]
+        obs = torch.cat([obs, orientation_flat, lidar_pts_flat], dim=-1)
+        # ¡Agrega este print justo antes del return!
+        print("====== ATENCION: EL TAMAÑO DE LA OBSERVACION ES:", obs.shape, "======")
+
+        
         observations = {"policy": obs}
         return observations
 
