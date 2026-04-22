@@ -16,6 +16,7 @@ import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
 from isaaclab.sensors.ray_caster import RayCaster, RayCasterCfg, MultiMeshRayCasterCfg
 from isaaclab.sensors.ray_caster.patterns.patterns_cfg import LidarPatternCfg
+import torch
 
 
 
@@ -141,18 +142,24 @@ MultiMeshRayCasterSensor = MultiMeshRayCasterCfg(
 class NbvPpoEnvCfg(DirectRLEnvCfg):
     # env
     decimation = 2 # controlamos cada cuántos pasos de simulación se ejecuta el loop de RL (acción, observación, reward)
-    episode_length_s = 5.0 
+    episode_length_s = 5.0
+    max_movements = 25
+
+
     # - spaces definition
     action_space = 6 # son las fuerzas aplicadas al brazo de 5dof 
-    observation_space = 80654 #82954 # Dof + Channels lidar 144
+    observation_space = 77446 # joints(6) + seg_lidar(13440) + esdf_3d(64000) = 77446
     state_space = 0
+
+    #poinnet parameters
+    num_classes = 11
+    num_points_lidar = 144
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 240, render_interval=decimation)
 
     # robot(s)
     robot_cfg: ArticulationCfg = SO101_Cfg
-
     maiz_cfg: RigidObjectCfg = maiz
 
     # sensor(s)
@@ -160,6 +167,10 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=6, env_spacing=4.0, replicate_physics=True)
+
+    #parameters for space 
+    radius = 0.5
+    height = 1.0
 
     # custom parameters/scales
     # - controllable joint

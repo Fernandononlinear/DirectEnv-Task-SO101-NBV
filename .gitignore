@@ -69,3 +69,13 @@ tests/
 
 # Docker history
 .isaac-lab-docker-history
+
+#carpetas
+outputs/
+Maps/
+debug_raw_lidar/
+debug_segmentation/
+
+
+*.pdf
+*.gv

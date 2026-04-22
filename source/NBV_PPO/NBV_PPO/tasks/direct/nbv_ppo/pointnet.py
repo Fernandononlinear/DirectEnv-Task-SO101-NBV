@@ -19,11 +19,8 @@ import torch.nn.functional as F
 # ============================================================================
 # T-net (Spatial Transformer Network)
 class Tnet(nn.Module):
-    ''' T-Net learns a Transformation matrix with a specified dimension '''
     def __init__(self, dim, num_points=2500):
         super(Tnet, self).__init__()
-
-        # dimensions for transform matrix
         self.dim = dim 
 
         self.conv1 = nn.Conv1d(dim, 64, kernel_size=1)
@@ -40,32 +37,32 @@ class Tnet(nn.Module):
         self.bn4 = nn.BatchNorm1d(512)
         self.bn5 = nn.BatchNorm1d(256)
 
-        self.max_pool = nn.MaxPool1d(kernel_size=num_points)
-        
+        # ❌ ELIMINA ESTA LÍNEA (ya no usaremos el pool rígido):
+        # self.max_pool = nn.MaxPool1d(kernel_size=num_points)
 
     def forward(self, x):
         bs = x.shape[0]
 
-        # pass through shared MLP layers (conv1d)
         x = self.bn1(F.relu(self.conv1(x)))
         x = self.bn2(F.relu(self.conv2(x)))
         x = self.bn3(F.relu(self.conv3(x)))
 
-        # max pool over num points
-        x = self.max_pool(x).view(bs, -1)
+        # ✅ REEMPLAZO DINÁMICO (Línea crítica):
+        # En lugar de usar self.max_pool(x), usamos torch.max
+        # Esto reduce [B, 1024, N] a [B, 1024, 1] sin importar cuánto valga N
+        x = torch.max(x, 2, keepdim=True)[0]
+        x = x.view(bs, -1) # Ahora x siempre es [B, 1024]
         
-        # pass through MLP
+        # Ahora la multiplicación de matrices (Línea 58) ya no fallará
         x = self.bn4(F.relu(self.linear1(x)))
         x = self.bn5(F.relu(self.linear2(x)))
         x = self.linear3(x)
 
-        # initialize identity matrix
         iden = torch.eye(self.dim, requires_grad=True).repeat(bs, 1, 1)
         if x.is_cuda:
-            iden = iden.cuda()
+            iden = iden.to(x.device) # Mejor usar x.device que .cuda()
 
         x = x.view(-1, self.dim, self.dim) + iden
-
         return x
 
 
@@ -122,7 +119,7 @@ class PointNetBackbone(nn.Module):
         self.bn5 = nn.BatchNorm1d(self.num_global_feats)
 
         # max pool to get the global features
-        self.max_pool = nn.MaxPool1d(kernel_size=num_points, return_indices=True)
+        
 
     
     def forward(self, x):
@@ -154,18 +151,22 @@ class PointNetBackbone(nn.Module):
         x = self.bn4(F.relu(self.conv4(x)))
         x = self.bn5(F.relu(self.conv5(x)))
 
-        # get global feature vector and critical indexes
-        global_features, critical_indexes = self.max_pool(x)
-        global_features = global_features.view(bs, -1)
+        # ✅ MODIFICADO: Pooling Robusto
+        # x tiene forma [B, 1024, N_puntos]
+        # torch.max(x, 2) devuelve (valores_maximos, indices)
+        global_features, critical_indexes = torch.max(x, 2, keepdim=True)
+
+        global_features = global_features.view(bs, -1) # Ahora es [B, 1024]
         critical_indexes = critical_indexes.view(bs, -1)
 
         if self.local_feat:
+            # ✅ MODIFICADO: Para que el repeat coincida con los puntos reales de entrada
+            n_pts = x.size(2) 
             features = torch.cat((local_features, 
-                                  global_features.unsqueeze(-1).repeat(1, 1, self.num_points)), 
+                                  global_features.unsqueeze(-1).repeat(1, 1, n_pts)), 
                                   dim=1)
 
             return features, critical_indexes, A_feat
-
         else:
             return global_features, critical_indexes, A_feat
 
