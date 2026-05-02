@@ -109,7 +109,7 @@ maiz = RigidObjectCfg(
             ),
             mass_props=sim_utils.MassPropertiesCfg(mass=0.1),
             collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=True),
-            scale=[0.2, 0.2, 0.2],
+            scale=[1.0, 1.0, 1.0]
         ),
         init_state=RigidObjectCfg.InitialStateCfg(
             pos=(0.0, -4.95, 0.0),     
@@ -145,10 +145,13 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     episode_length_s = 5.0
     max_movements = 25
 
+    TARGET_PRIM_PATH = "/World/envs/env_0/base_link"  # Ruta del prim que contiene la articulación o links a publicar en el TF (puede usar comodines como env_.* para aplicar a todos los entornos)
+    PARENT_PRIM_PATH = "/World"
+
 
     # - spaces definition
     action_space = 6 # son las fuerzas aplicadas al brazo de 5dof 
-    observation_space = 77446 # joints(6) + seg_lidar(13440) + esdf_3d(64000) = 77446
+    observation_space = 13446# joints(6) + seg_lidar(13440) + esdf_3d(64000) = 77446
     state_space = 0
 
     #poinnet parameters

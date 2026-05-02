@@ -29,6 +29,7 @@ import threading
 
 
 
+
 from .nbv_ppo_env_cfg import NbvPpoEnvCfg
 
 
@@ -49,6 +50,7 @@ class NbvPpoEnv(DirectRLEnv):
             # 1. INICIALIZACIÓN DE BUFFERS Y MODELO POINTNET
             # ================================================================
             # Inicialización del buffer para contar movimientos (reseteado cada episodio)
+            #contador de movimientos para penalización (se puede mover a cfg?)
             self.movement_count_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
 
             # Carga del modelo de segmentación PointNet
@@ -82,22 +84,8 @@ class NbvPpoEnv(DirectRLEnv):
             import omni.kit.app
             manager = omni.kit.app.get_app().get_extension_manager()
             manager.set_extension_enabled_immediate("isaacsim.ros2.bridge", True)
-
-            # Buffers de ESDF 3D
-            self._esdf_3d_size = 64000
-            self._esdf_3d_buf  = np.full(self._esdf_3d_size, 0.5, dtype=np.float32)
-            self._esdf_3d_lock = threading.Lock()
-            self._esdf_3d_received = False
-
-            # Buffers de nvblox (si los usas en get_observations)
-            self._nvblox_obs_size = 100 * 100
-            self._nvblox_obs_buf  = np.zeros(self._nvblox_obs_size, dtype=np.float32)
-            self._nvblox_lock = threading.Lock()
-            self._nvblox_received = False
-
-            # Buffer del mapa / SDF obs (si lo usas)
-            self._sdf_obs_buf = np.zeros(10000, dtype=np.float32)
-            self._sdf_received = False
+            manager.set_extension_enabled_immediate("omni.graph.action", True)
+        
 
             # ================================================================
             # 4. INICIALIZACIÓN ROBUSTA DE ROS 2 (PUBLISHERS Y TFS)
@@ -114,19 +102,8 @@ class NbvPpoEnv(DirectRLEnv):
                 from nav_msgs.msg import OccupancyGrid
                 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
                 from sensor_msgs.msg import JointState
+                from rosgraph_msgs.msg import Clock
 
-                # MoveIt imports — opcionales, no bloquean si fallan
-                try:
-                    from rclpy.action import ActionClient
-                    from moveit_msgs.action import MoveGroup
-                    from moveit_msgs.msg import Constraints, PositionConstraint, BoundingVolume
-                    from shape_msgs.msg import SolidPrimitive
-                    self._moveit_available = True
-                except ImportError as e:
-                    print(f"[ROS2] ⚠️  MoveIt no disponible (normal en entorno de entrenamiento): {e}")
-                    self._moveit_available = False
-
-                # ... resto del init ROS igual ...
 
                 # Manejo del wrapper de Isaac Sim para rclpy
                 try:
@@ -136,42 +113,9 @@ class NbvPpoEnv(DirectRLEnv):
                     # Si rclpy.ok() lanza AttributeError, asumimos que Isaac Sim ya lo inicializó
                     pass
 
-                
-                
+                #nodo ROS2 para publicar estados y datos de isaaclab
                 self._ros_node = rclpy.create_node('isaac_lab_nbv_publisher')
                 
-                # ¡ÉXITO! Encendemos la bandera
-                #self._ros_enabled = True
-
-                # Publicar el estado de las articulaciones del robot (opcional, pero útil para debugging y visualización en RViz)
-                
-                from sensor_msgs.msg import JointState
-                self._joint_state_pub = self._ros_node.create_publisher(
-                    JointState, '/joint_states', 10
-                )
-                self._joint_names = [
-                    'shoulder_pan', 'shoulder_lift', 'elbow_flex',
-                    'wrist_flex', 'wrist_roll', 'gripper'
-                ]
-                
-                
-                
-                
-                # Buffer para el mapa (100x100 = 10000 valores)
-                self._sdf_obs_buf = np.zeros(10000, dtype=np.float32)
-                self._sdf_received = False
-                
-                from std_msgs.msg import Float32MultiArray
-
-            
-
-                self._esdf_3d_sub = self._ros_node.create_subscription(
-                    Float32MultiArray,
-                    '/nbv/esdf_grid_3d',
-                    self._cb_esdf_3d,
-                    10
-                )
-                print("[ROS2] ✅ Suscrito a /nbv/esdf_grid_3d (ESDF 3D nvblox)")
 
                 qos_sensor = QoSProfile(
                     reliability=ReliabilityPolicy.RELIABLE,   # sensor_data standard
@@ -180,31 +124,47 @@ class NbvPpoEnv(DirectRLEnv):
                     depth=1
                     )
 
+
+                
+                self._joint_names = [
+                    'shoulder_pan', 'shoulder_lift', 'elbow_flex',
+                    'wrist_flex', 'wrist_roll', 'gripper'
+                ]
+
+                #publisher para el estado de los joints para robot_state_publisher de ROS2 
+                self._joint_state_pub = self._ros_node.create_publisher(
+                    JointState, '/joint_states', 10
+                )
+
+
+                #los 4 nodos que tiene que estar publicando isaac para nvblox
+                #clock, pointcloud, pose, tf
+
+                self._clock_pub = self._ros_node.create_publisher(
+                    Clock, '/clock', 10
+                )
+                self._pose_pub = self._ros_node.create_publisher(
+                    PoseStamped, '/nbv/pose_lidar', qos_sensor
+                )
                 # Publishers
                 self._pc_pub = self._ros_node.create_publisher(
                     PointCloud2, '/nbv/plant_pointcloud', qos_sensor
                 )
-                self._target_pub = self._ros_node.create_publisher(
-                    PoseStamped, '/nbv/target_pose', 10
-                )
-
-
-                # En el método donde publicas los datos (ej. _get_observations o un step de ROS)
-                # Dentro del __init__ o el método donde configuras ROS:
+                print("[ROS2] ✅ Publisher para /clock creado")
+                print("[ROS2] ✅ Publisher para /nbv/pose_lidar creado")
+                print("[ROS2] ✅ Publisher para /nbv/plant_pointcloud creado")
+                # TF Broadcaster para la base del robot (si es necesario)
                 self._tf_broadcaster = TransformBroadcaster(self._ros_node)
+                print("[ROS2] ✅ Publisher para /tf creado")
 
-                from nav_msgs.msg import OccupancyGrid
-                from std_msgs.msg import Float32MultiArray
-    
-        
+                # StaticTransformBroadcaster para plant_frame (frame fijo en la planta)
+                self._static_tf_broadcaster = StaticTransformBroadcaster(self._ros_node)
+                self._plant_tf_published = False
+                print("[ROS2] ✅ StaticTransformBroadcaster para plant_frame creado")
+
                 
-                self._nvblox_sub = self._ros_node.create_subscription(
-                    OccupancyGrid,
-                    '/nvblox_node/static_occupancy_grid',
-                    self._cb_nvblox,
-                    10
-                )
-                print("[ROS2] ✅ Suscrito a /nvblox_node/static_occupancy_grid")
+               
+
 
 
                 # Hilo para spin (no bloqueante)
@@ -216,7 +176,7 @@ class NbvPpoEnv(DirectRLEnv):
                 self._ros_thread.start()
 
                 self._ros_enabled = True
-                print("[ROS2] ✅ Nodo ROS2 inicializado correctamente (Humble)")
+                print("[ROS2] ✅ Nodo ROS2 inicializado correctamente (JAZZY)")
                 print("[ROS2] ✅ TF: world → base_link publicado")
 
             except Exception as e:
@@ -229,60 +189,101 @@ class NbvPpoEnv(DirectRLEnv):
 
 
 
-    def _cb_esdf_3d(self, msg):
-        data = np.array(msg.data, dtype=np.float32)
-        buf = np.full(self._esdf_3d_size, 0.5, dtype=np.float32)
-        n = min(len(data), self._esdf_3d_size)
-        buf[:n] = data[:n]
-        with self._esdf_3d_lock:
-            self._esdf_3d_buf = buf
-            self._esdf_3d_received = True
+    def _publish_robot_base_tf(self, stamp=None):
+        from geometry_msgs.msg import TransformStamped
+        robot_pos  = self.robot.data.root_pos_w[0]
+        robot_quat = self.robot.data.root_quat_w[0]
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp    = stamp or self._ros_node.get_clock().now().to_msg()
+        tf_msg.header.frame_id = 'world'
+        tf_msg.child_frame_id  = 'base_link'
+        tf_msg.transform.translation.x = float(robot_pos[0])
+        tf_msg.transform.translation.y = float(robot_pos[1])
+        tf_msg.transform.translation.z = float(robot_pos[2])
+        tf_msg.transform.rotation.w = float(robot_quat[0])
+        tf_msg.transform.rotation.x = float(robot_quat[1])
+        tf_msg.transform.rotation.y = float(robot_quat[2])
+        tf_msg.transform.rotation.z = float(robot_quat[3])
+        self._tf_broadcaster.sendTransform(tf_msg)
 
-    def _publish_robot_base_tf(self):
-                    from geometry_msgs.msg import TransformStamped
-                    
-                    tf_msg = TransformStamped()
-                    # Sincronización crucial: usar el tiempo actual del nodo
-                    tf_msg.header.stamp = self._ros_node.get_clock().now().to_msg()
-                    tf_msg.header.frame_id = 'world'
-                    tf_msg.child_frame_id = 'base_link'
-                    
-                    # Aquí deberías poner la posición real de tu robot en Isaac
-                    # Si por ahora es fijo, déjalo así, pero DINÁMICO
-                    tf_msg.transform.translation.x = 0.0 
-                    tf_msg.transform.translation.y = 0.0
-                    tf_msg.transform.translation.z = 0.0
-                    tf_msg.transform.rotation.w = 1.0
-                    
-                    # USA EL BROADCASTER DINÁMICO, NO EL ESTÁTICO
-                    self._tf_broadcaster.sendTransform(tf_msg)
+    def _publish_plant_tf(self, stamp=None):
+        """Publica transform estático world → plant_frame en la posición del maíz."""
+        from geometry_msgs.msg import TransformStamped
+        if self._plant_tf_published:
+            return
 
-    def _cb_esdf_3d(self, msg):
-        data = np.array(msg.data, dtype=np.float32)
-        with self._esdf_3d_lock:
-            self._esdf_3d_buf = data
+        maiz_pos = self.maiz.data.root_pos_w[0]
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp    = stamp or self._ros_node.get_clock().now().to_msg()
+        tf_msg.header.frame_id = 'world'
+        tf_msg.child_frame_id  = 'plant_frame'
+        tf_msg.transform.translation.x = float(maiz_pos[0])
+        tf_msg.transform.translation.y = float(maiz_pos[1])
+        tf_msg.transform.translation.z = float(maiz_pos[2])
+        tf_msg.transform.rotation.w = 1.0
+        tf_msg.transform.rotation.x = 0.0
+        tf_msg.transform.rotation.y = 0.0
+        tf_msg.transform.rotation.z = 0.0
+        self._static_tf_broadcaster.sendTransform(tf_msg)
+        self._plant_tf_published = True
+        print(f"[ROS2] ✅ plant_frame publicado en world: x={maiz_pos[0]:.3f}, y={maiz_pos[1]:.3f}, z={maiz_pos[2]:.3f}")
+
+    def setup_ros2_tf_graph(self):
+        import omni.graph.core as og
+        import omni.usd
+        from pxr import UsdGeom
+
+        # 1. Obtener el escenario
+        stage = omni.usd.get_context().get_stage()
+        if not stage:
+            print("[ROS2] ⚠️ No hay escenario cargado aún.")
+            return
+
+        # 2. Forzar la creación del Prim padre (/World) si no existe
+        if not stage.GetPrimAtPath("/World"):
+            UsdGeom.Xform.Define(stage, "/World")
+
+        keys = og.Controller.Keys
+
+        # 4. Crear el grafo de ROS 2
+        try:
+            (graph, nodes, _, _) = og.Controller.edit(
+                {"graph_path": "/World/ActionGraph", "evaluator_name": "execution"},
+                {
+                    keys.CREATE_NODES: [
+                        ("OnPlaybackTick", "omni.graph.action.OnPlaybackTick"),
+                        ("PublishTF", "isaacsim.ros2.bridge.ROS2PublishTransformTree"),
+                    ],
+                    keys.CONNECT: [
+                        ("OnPlaybackTick.outputs:tick", "PublishTF.inputs:execIn"),
+                    ],
+                    keys.SET_VALUES: [
+                        ("PublishTF.inputs:topicName", "tf"),
+                        ("PublishTF.inputs:staticPublisher", False),
+                        ("PublishTF.inputs:queueSize", 100),
+                    ],
+                },
+            )
+            
+            # 5. Asignar el robot al nodo
+            og.Controller.set(
+                og.Controller.attribute("/World/ActionGraph/PublishTF.inputs:targetPrims"),
+                [self.cfg.TARGET_PRIM_PATH]
+            )
+            print("[ROS2] ✅ Grafo TF creado exitosamente en /World/ActionGraph")
+
+            # 2. (Opcional) Asignar el Parent Prim (por defecto usa World si no se pone)
+            og.Controller.set(
+                og.Controller.attribute("/World/ActionGraph/PublishTF.inputs:parentPrim"),
+                [self.cfg.PARENT_PRIM_PATH]
+            )
+            
+        except Exception as e:
+            print(f"[ROS2] ❌ Error creando el grafo: {e}")
         
-    def _cb_sdf_map(self, msg):
-                    """
-                    Procesa el OccupancyGrid de nvblox.
-                    Valores: 0=libre, 100=ocupado, -1=desconocido.
-                    """
-                    # Convertir a numpy
-                    data = np.array(msg.data, dtype=np.float32)
-                    
-                    # Normalización para la red neuronal:
-                    # Mapeamos: 0 (libre) -> 0.0, 100 (ocupado) -> 1.0, -1 (desconocido) -> 0.5
-                    data_norm = np.where(data < 0, 0.5, data / 100.0)
-                    
-                    # Ajuste de tamaño por seguridad (debe coincidir con tu observación de 10000)
-                    if len(data_norm) >= 10000:
-                        self._sdf_obs_buf = data_norm[:10000]
-                    else:
-                        # Si el mapa es más pequeño, rellenamos con 0.5 (desconocido)
-                        self._sdf_obs_buf[:] = 0.5
-                        self._sdf_obs_buf[:len(data_norm)] = data_norm
-                        
-                    self._sdf_received = True
+
+   
+
 
     def _cb_nvblox(self, msg):
         """Convierte OccupancyGrid de nvblox a tensor de observación."""
@@ -299,9 +300,7 @@ class NbvPpoEnv(DirectRLEnv):
             self._nvblox_obs_buf = buf
             self._nvblox_received = True
 
-    # Callback temporal para debug:
-    def _cb_esdf_debug(self, msg):
-        print(f"ESDF 3D: {msg.width * msg.height} puntos, campos: {[f.name for f in msg.fields]}")
+    
 
     def _setup_scene(self):
         # 1. Spawn manual de los objetos SOLO en la plantilla (env_0)
@@ -331,6 +330,8 @@ class NbvPpoEnv(DirectRLEnv):
         # 4. AHORA INICIALIZAMOS EL SENSOR (Forma robusta usando class_type)
         self.lidar = self.cfg.sensor_cfg.class_type(self.cfg.sensor_cfg)
         self.scene.sensors["ray_caster"] = self.lidar
+        
+        
         
        
 
@@ -372,68 +373,50 @@ class NbvPpoEnv(DirectRLEnv):
     #5 effort joinst
     def _apply_action(self) -> None:
         """
-        Convierte el XYZ objetivo en ángulos articulares y "teletransporta" el brazo.
+        Mantiene el brazo en la posición target cada paso de física.
+        Sin esto, los actuadores PD no tienen target y el brazo cede contra la gravedad.
         """
-        # Aquí hay dos caminos dependiendo de qué tan configurado tengas tu robot en Isaac Lab:
-        
-        # ---------------------------------------------------------
-        # CAMINO A: Si solo quieres mover la cámara/sensor suelto (Sin renderizar el brazo)
-        # Ideal para entrenar NBV puramente visual muy rápido.
-        # ---------------------------------------------------------
-        #self.lidar.set_world_poses(positions=self.target_xyz)
-        
-        
-        # ---------------------------------------------------------
-        # CAMINO B: Mover el brazo robótico (Cinemática Inversa Interna)
-        # ---------------------------------------------------------
-        # Para esto, Isaac Lab requiere que configures un ik_controller en el __init__, ej:
-        # self.ik_controller = DifferentialIKController(cfg=ik_cfg, num_envs=self.num_envs, device=self.device)
-        
-        # Si ya tienes tu ik_controller, el código sería así:
-        """
-        # 1. Obtener el estado actual del efector final
-        ee_pos = self.robot.data.body_pos_w[:, self.ee_link_idx]
-        ee_quat = self.robot.data.body_quat_w[:, self.ee_link_idx]
-        
-        # 2. Calcular los comandos de velocidad o posición de los joints para llegar al target_xyz
-        # Asumimos una orientación fija (ej. mirando al centro) 
-        target_quat = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device).repeat(self.num_envs, 1)
-        
-        joint_pos_target = self.ik_controller.compute(
-            target_pos=self.target_xyz,
-            target_quat=target_quat,
-            ee_pos=ee_pos,
-            ee_quat=ee_quat,
-            jacobian=self.robot.root_physx_view.get_jacobians()[:, self.ee_link_idx, :, :]
-        )
-        
-        # 3. Aplicar a los motores (Isaac Lab los moverá rapidísimo por físicas)
-        self.robot.set_joint_position_target(joint_pos_target)
-        """
-        pass # Quita este pass cuando habilites el bloque de arriba
+        self.robot.set_joint_position_target(self.target_pos)
     
 
 
     def _get_observations(self) -> dict:
         # 1. Obtener datos crudos en Coordenadas del Mundo
         hits_w = self.lidar.data.ray_hits_w 
+
+        if self.common_step_counter == 1:
+            
+            env_idx = 0
+            
+            # Estado del sensor
+            lidar_pos  = self.lidar.data.pos_w[env_idx].cpu().numpy()
+            lidar_quat = self.lidar.data.quat_w[env_idx].cpu().numpy()  # wxyz
+            maiz_pos   = self.maiz.data.root_pos_w[env_idx].cpu().numpy()
+            
+            hits = hits_w[env_idx].cpu().numpy()  # [N, 3]
+            inf_mask = ~np.isfinite(hits).all(axis=1)
+            valid_hits = hits[~inf_mask]
+            
+            print("="*50)
+            print(f"LIDAR pos:  {lidar_pos}")
+            print(f"LIDAR quat: {lidar_quat} (wxyz)")
+            print(f"MAIZ pos:   {maiz_pos}")
+            vec_to_maiz = maiz_pos - lidar_pos
+            print(f"Vector lidar→maiz: {vec_to_maiz}")
+            print(f"Distancia al maiz: {np.linalg.norm(vec_to_maiz):.3f} m")
+            print(f"Rayos totales: {len(hits)}, Válidos: {len(valid_hits)}, Inf: {inf_mask.sum()}")
+            if len(valid_hits) > 0:
+                print(f"Hits válidos — media: {valid_hits.mean(axis=0)}")
+            else:
+                print("NO HAY HITS VÁLIDOS — lidar no apunta al maíz")
+            print("="*50)
+
         
         # 2. Convertir a Coordenadas Locales (Centradas en el Lidar)
         lidar_pos = self.lidar.data.pos_w.unsqueeze(1) 
         lidar_local = hits_w - lidar_pos
 
-        # =======================================================
-        # 🚨 PARCHE CRÍTICO PARA POINTNET 🚨
-        # Reemplazamos infinitos y NaNs ANTES de dárselo a la red
-        # =======================================================
-        lidar_local_saneado = torch.nan_to_num(
-            lidar_local, 
-            nan=0.0, 
-            posinf=10.0,  # Los rayos vacíos apuntarán a 10 metros
-            neginf=-10.0
-        )
-        #puntos para Nvblox
-        pts_nbvlox = hits_w
+        
 
         
         # 3. ¡EJECUTAR POINTNET! 
@@ -454,15 +437,6 @@ class NbvPpoEnv(DirectRLEnv):
             print(f"[DEBUG] maiz pos env_0:  {self.maiz.data.root_pos_w[0].cpu().numpy()}")
             print(f"[DEBUG] env_0 origin:    {self.scene.env_origins[0].cpu().numpy()}")
             print(f"[DEBUG] rayos válidos:   {torch.isfinite(hits_w[0]).all(dim=-1).sum()}/13440")
-            valid_mask = torch.isfinite(hits_w[0]).all(dim=-1)
-            if valid_mask.sum() > 0:
-                valid_pts = hits_w[0][valid_mask].cpu().numpy()
-                print(f"[DEBUG] hits válidos rango:")
-                print(f"  x: [{valid_pts[:,0].min():.2f}, {valid_pts[:,0].max():.2f}]")
-                print(f"  y: [{valid_pts[:,1].min():.2f}, {valid_pts[:,1].max():.2f}]")
-                print(f"  z: [{valid_pts[:,2].min():.2f}, {valid_pts[:,2].max():.2f}]")
-                print(f"[DEBUG] AABB bridge: center=[4.0,-2.35,0.5], size=2.0")
-                print(f"  AABB x: [3.0, 5.0], y: [-3.35, -1.35], z: [-0.5, 1.5]")
             
 
         # ==========================================================
@@ -471,10 +445,15 @@ class NbvPpoEnv(DirectRLEnv):
         # ==========================================================
         if self._ros_enabled:
             try:
-                self._publish_robot_base_tf()
-                self._publish_organized_pointcloud(hits_w)
+                # Obtener el timestamp UNA SOLA VEZ y usarlo en ambos
+                import rclpy.time
+                stamp = self._ros_node.get_clock().now().to_msg()
+                self._publish_robot_base_tf(stamp)
+                self._publish_plant_tf(stamp)
+                self._publish_lidar_pose(stamp)
+                self._publish_organized_pointcloud(hits_w, stamp)
             except Exception as e:
-                print(f"[ROS2] Error publicando nube: {e}")
+                print(f"[ROS2] Error publicando: {e}")
 
         # ==========================================================
         # --- INICIO BLOQUE VISUALIZACIÓN SEGMENTADA EN VIVO (OPEN3D) ---
@@ -505,7 +484,6 @@ class NbvPpoEnv(DirectRLEnv):
                 #print(f"Clases únicas detectadas por PointNet: {np.unique(clases_finales)}")
                 
                 # CREAR NUBE PARA OPEN3D
-                import open3d as o3d
                 pcd = o3d.geometry.PointCloud()
                 pcd.points = o3d.utility.Vector3dVector(pts_finales)
                 
@@ -567,24 +545,10 @@ class NbvPpoEnv(DirectRLEnv):
                 pass
         
 
-        # En _get_observations(), después del with self._esdf_3d_lock:
-        with self._esdf_3d_lock:
-            esdf_np = self._esdf_3d_buf.copy()
 
-        # Debug temporal — muestra cada 200 steps
-        if self.common_step_counter % 200 == 0:
-            ocupados = (esdf_np < 0.4).sum()   # voxeles ocupados (dist < 0)
-            libres   = (esdf_np > 0.6).sum()   # voxeles libres
-            descon   = ((esdf_np >= 0.4) & (esdf_np <= 0.6)).sum()  # desconocidos
-            print(f"[ESDF 3D] Step {self.common_step_counter}: "
-                f"ocupados={ocupados}, libres={libres}, desconocidos={descon} "
-                f"| min={esdf_np.min():.3f} max={esdf_np.max():.3f} mean={esdf_np.mean():.3f}")
-
-        esdf_tensor = torch.from_numpy(esdf_np).to(self.device)
-        esdf_obs = esdf_tensor.unsqueeze(0).expand(self.num_envs, -1)
 
         # joints(6) + seg_lidar(13440) + esdf_3d(8000) = 21446
-        obs = torch.cat([obs_joints, seg_obs_flat, esdf_obs], dim=-1)
+        obs = torch.cat([obs_joints, seg_obs_flat], dim=-1)
         """""
         if self.common_step_counter % 500 == 0:
             import matplotlib
@@ -602,58 +566,110 @@ class NbvPpoEnv(DirectRLEnv):
             plt.savefig(f'/tmp/esdf_step_{self.common_step_counter}.png', dpi=100)
             plt.close()
             print(f"[ESDF] Imagen guardada: /tmp/esdf_step_{self.common_step_counter}.png")
+
         """""
+        
         return {"policy": obs}
 
     # En NbvPpoEnv — reemplazar _publish_plant_pointcloud por esto:
 
-    def _publish_organized_pointcloud(self, lidar_local_raw: torch.Tensor):
-        """
-        Publica la nube organizada con NaN reales para rayos vacíos.
-        nvblox interpreta NaN correctamente como puntos inválidos.
-        NO usar lidar_local_saneado (tiene ceros que rompen nvblox).
-        """
+    def _publish_organized_pointcloud(self, hits_w, stamp=None):
+        from isaaclab.utils.math import quat_rotate_inverse
         from sensor_msgs.msg import PointCloud2, PointField
-
         LIDAR_HEIGHT = 70
         LIDAR_WIDTH  = 192
+        total        = LIDAR_HEIGHT * LIDAR_WIDTH
 
-        # Usar lidar_local RAW (con NaN), NO el saneado
-        pts = lidar_local_raw[0].cpu().numpy().astype(np.float32)  # [13440, 3]
+        lidar_pos_w = self.lidar.data.pos_w[0]
+        lidar_quat_w = self.lidar.data.quat_w[0]
+        pts_centered = hits_w[0] - lidar_pos_w
+        pts_local = quat_rotate_inverse(lidar_quat_w, pts_centered)
+        pts = pts_local.cpu().numpy().astype(np.float32)
 
-        total = LIDAR_HEIGHT * LIDAR_WIDTH  # 13440
+        # Alinear frame del RayCaster Isaac Lab → frame REP-103 de nvblox
+        # Isaac Lab: +Z=forward, +Y=left, -X=up
+        # nvblox:    +X=forward, +Y=left, +Z=up
+        pts = np.stack([pts[:, 2], pts[:, 1], -pts[:, 0]], axis=1)
+
+        # DEBUG: Calcular ángulos de elevación para diagnóstico nvblox
+        if not hasattr(self, '_debug_count'):
+            self._debug_count = 0
+        self._debug_count += 1
+        if self._debug_count % 100 == 0:
+            valid_mask_debug = np.isfinite(pts).all(axis=1)
+            pts_valid = pts[valid_mask_debug]
+            if len(pts_valid) > 0:
+                r = np.linalg.norm(pts_valid, axis=1)
+                elev_rad = np.arcsin(np.clip(pts_valid[:, 2] / r, -1.0, 1.0))
+                elev_deg = np.degrees(elev_rad)
+                az_rad = np.arctan2(pts_valid[:, 1], pts_valid[:, 0])
+                az_deg = np.degrees(az_rad)
+                print(f"\n[NVBLOX DEBUG] step={self.common_step_counter}, valid_pts={len(pts_valid)}")
+                print(f"  Elevación: min={elev_deg.min():.1f}°, max={elev_deg.max():.1f}°, media={elev_deg.mean():.1f}°")
+                print(f"  Azimuth:   min={az_deg.min():.1f}°, max={az_deg.max():.1f}°")
+                print(f"  Distancia: min={r.min():.4f}m, max={r.max():.4f}m")
+                # nvblox usa polar_angle = pi/2 - elevation
+                polar_min = 90.0 - elev_deg.max()
+                polar_max = 90.0 - elev_deg.min()
+                print(f"  Polar angle (nvblox): min={polar_min:.1f}°, max={polar_max:.1f}°")
+                print(f"  FOV nvblox espera: ±50° → elevación en [-50°, +50°]")
+                if np.any(elev_deg > 50.0) or np.any(elev_deg < -50.0):
+                    print(f"  ❌ Puntos FUERA del FOV nvblox!")
+                else:
+                    print(f"  ✓ Todos los puntos dentro del FOV nvblox")
+                # Imprimir 3 puntos de ejemplo
+                for i in range(min(3, len(pts_valid))):
+                    print(f"  pt[{i}]: x={pts_valid[i,0]:.4f} y={pts_valid[i,1]:.4f} z={pts_valid[i,2]:.4f} dist={r[i]:.4f}")
+
         if pts.shape[0] < total:
             pad = np.full((total - pts.shape[0], 3), np.nan, dtype=np.float32)
             pts = np.vstack([pts, pad])
         else:
             pts = pts[:total]
+        pts[~np.isfinite(pts)] = np.nan
 
-        # Reemplazar inf por NaN (nvblox acepta NaN, no inf)
-        pts = np.where(np.isinf(pts), np.nan, pts)
-        
-        # Además, reemplazar puntos exactamente en (0,0,0) por NaN
-        # (rayos que no golpearon nada pero quedaron en origen)
-        zeros_mask = (pts == 0.0).all(axis=1)
-        pts[zeros_mask] = np.nan
+        valid_mask = np.isfinite(pts).all(axis=1)
+        valid_count = valid_mask.sum()
+        if valid_count < 10:
+            return
 
-        pts_organized = pts.reshape(LIDAR_HEIGHT, LIDAR_WIDTH, 3)
-
+        time_col = np.zeros((total, 1), dtype=np.float32)
+        pts_with_time = np.concatenate([pts, time_col], axis=1)
+        pts_with_time = np.ascontiguousarray(pts_with_time)
+        raw_bytes = pts_with_time.tobytes()
         msg = PointCloud2()
-        msg.header.stamp = self._ros_node.get_clock().now().to_msg()
-        msg.header.frame_id = 'base_link'
-        msg.height = LIDAR_HEIGHT
-        msg.width  = LIDAR_WIDTH
-        msg.is_dense = False  # NaN presentes
-        msg.is_bigendian = False
+        msg.header.stamp     = stamp or self._ros_node.get_clock().now().to_msg()
+        msg.header.frame_id  = 'gripper_link'
+        msg.height           = LIDAR_HEIGHT
+        msg.width            = LIDAR_WIDTH
+        msg.is_dense         = False
+        msg.is_bigendian     = False
         msg.fields = [
-            PointField(name='x', offset=0,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='y', offset=4,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='z', offset=8,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='x',    offset=0,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='y',    offset=4,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='z',    offset=8,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='time', offset=12, datatype=PointField.FLOAT32, count=1),
         ]
-        msg.point_step = 12
-        msg.row_step   = 12 * LIDAR_WIDTH
-        msg.data       = pts_organized.tobytes()
+        msg.point_step = 16
+        msg.row_step   = 16 * LIDAR_WIDTH
+        msg.data       = raw_bytes
         self._pc_pub.publish(msg)
+
+    def _publish_lidar_pose(self, stamp=None):
+        from geometry_msgs.msg import PoseStamped
+        lidar_pos  = self.lidar.data.pos_w[0]
+        lidar_quat = self.lidar.data.quat_w[0]
+        pose_msg = PoseStamped()
+        pose_msg.header.stamp    = stamp or self._ros_node.get_clock().now().to_msg()
+        pose_msg.header.frame_id = 'world'
+        pose_msg.pose.position.x = float(lidar_pos[0])
+        pose_msg.pose.position.y = float(lidar_pos[1])
+        pose_msg.pose.position.z = float(lidar_pos[2])
+        pose_msg.pose.orientation.w = float(lidar_quat[0])
+        pose_msg.pose.orientation.x = float(lidar_quat[1])
+        pose_msg.pose.orientation.y = float(lidar_quat[2])
+        pose_msg.pose.orientation.z = float(lidar_quat[3])
+        self._pose_pub.publish(pose_msg)
 
         
 
@@ -696,14 +712,14 @@ class NbvPpoEnv(DirectRLEnv):
             target_points_count = (mask_clases & valid_hits_mask).sum(dim=-1).float()
             rew_classes = target_points_count * scale_target_class
             
-        # MÓDULO D: Next Best View (NBV) - Puntos Nuevos (Octree)
-        rew_new_points = self._reward_new_points_octree()
+        
 
         # ==========================================================
         # 3. SUMA TOTAL
         # ==========================================================
-        total_reward = rew_step + rew_points + rew_classes + rew_new_points
+        total_reward = rew_step + rew_points + rew_classes 
         
+
         return total_reward
 
     def _reward_new_points_octree(self) -> torch.Tensor:
