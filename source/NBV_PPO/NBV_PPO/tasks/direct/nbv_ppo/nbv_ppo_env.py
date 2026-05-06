@@ -32,7 +32,7 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.movement_count_buf = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
 
-        self._plant_offset = np.array([0.0, -0.35, 0.0], dtype=np.float32)
+        self._plant_offset = np.array([0.0, 3.5, 0.0], dtype=np.float32)
 
         self._plant_pos_w = torch.zeros((self.num_envs, 3), device=self.device)
         self._plant_quat_w = torch.zeros((self.num_envs, 4), device=self.device)
@@ -89,9 +89,11 @@ class NbvPpoEnv(DirectRLEnv):
             self._clock_pub = self._ros_node.create_publisher(Clock, '/clock', 10)
             self._pose_pub = self._ros_node.create_publisher(PoseStamped, '/nbv/pose_lidar', qos_sensor)
             self._pc_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud', qos_sensor)
+            self._pc_fixed_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud_fixed', qos_sensor)
             print("[ROS2] Publisher para /clock creado")
             print("[ROS2] Publisher para /nbv/pose_lidar creado")
             print("[ROS2] Publisher para /nbv/plant_pointcloud creado")
+            print("[ROS2] Publisher para /nbv/plant_pointcloud_fixed creado")
 
             self._tf_broadcaster = TransformBroadcaster(self._ros_node)
             self._static_tf_broadcaster = StaticTransformBroadcaster(self._ros_node)
@@ -117,7 +119,7 @@ class NbvPpoEnv(DirectRLEnv):
         theta = np.random.uniform(0, 2 * np.pi, n)
         z = np.random.uniform(0, self.cfg.nbv_cylinder_height, n)
 
-        self._plant_offset = np.array([0.0, -0.35, 0.0], dtype=np.float32)
+        self._plant_offset = np.array([0.0, 3.5, 0.0], dtype=np.float32)
 
         self.cylinder_positions = np.zeros((n, 3), dtype=np.float32)
         self.cylinder_positions[:, 0] = self.cfg.nbv_cylinder_radius * np.cos(theta) + self._plant_offset[0]
@@ -212,7 +214,7 @@ class NbvPpoEnv(DirectRLEnv):
         import copy
         maiz_spawn_cfg = copy.deepcopy(self.cfg.maiz_cfg)
         maiz_spawn_cfg.prim_path = "/World/envs/env_0/Maiz"
-        maiz_spawn_cfg.spawn.func("/World/envs/env_0/Maiz", maiz_spawn_cfg.spawn, translation=(0.0, -0.35, 0.0))
+        maiz_spawn_cfg.spawn.func("/World/envs/env_0/Maiz", maiz_spawn_cfg.spawn, translation=(0.0, 3.5, 0.0))
 
         prim_utils.create_prim("/World/envs/env_0/Lidar", "Xform")
 
@@ -343,6 +345,7 @@ class NbvPpoEnv(DirectRLEnv):
                 self._publish_plant_tf(stamp)
                 self._publish_lidar_pose(stamp)
                 self._publish_organized_pointcloud(hits_w, stamp)
+                self._publish_fixed_pointcloud(hits_w, stamp)
             except Exception as e:
                 print(f"[ROS2] Error publicando: {e}")
 
@@ -451,7 +454,12 @@ class NbvPpoEnv(DirectRLEnv):
         if valid_count < 10:
             return
 
+        # Time field: incremental per row (0 to 20ms) so nvblox scan_duration > 0
         time_col = np.zeros((total, 1), dtype=np.float32)
+        for row in range(LIDAR_HEIGHT):
+            start = row * LIDAR_WIDTH
+            end = start + LIDAR_WIDTH
+            time_col[start:end] = (row / (LIDAR_HEIGHT - 1)) * 0.020
         pts_with_time = np.concatenate([pts, time_col], axis=1)
         pts_with_time = np.ascontiguousarray(pts_with_time)
         raw_bytes = pts_with_time.tobytes()
@@ -473,6 +481,52 @@ class NbvPpoEnv(DirectRLEnv):
         msg.row_step = 16 * LIDAR_WIDTH
         msg.data = raw_bytes
         self._pc_pub.publish(msg)
+
+    def _publish_fixed_pointcloud(self, hits_w, stamp=None):
+        """Publica nube en world frame (fija respecto al suelo) para visualización"""
+        from sensor_msgs.msg import PointCloud2, PointField
+        LIDAR_HEIGHT = 70
+        LIDAR_WIDTH = 192
+        total = LIDAR_HEIGHT * LIDAR_WIDTH
+
+        # hits_w ya está en world frame
+        pts = hits_w[0].cpu().numpy().astype(np.float32)
+
+        if pts.shape[0] < total:
+            pad = np.full((total - pts.shape[0], 3), np.nan, dtype=np.float32)
+            pts = np.vstack([pts, pad])
+        else:
+            pts = pts[:total]
+        pts[~np.isfinite(pts)] = np.nan
+
+        valid_mask = np.isfinite(pts).all(axis=1)
+        valid_count = valid_mask.sum()
+        if valid_count < 10:
+            return
+
+        # Time field simple para visualización
+        time_col = np.full((total, 1), 0.001, dtype=np.float32)
+        pts_with_time = np.concatenate([pts, time_col], axis=1)
+        pts_with_time = np.ascontiguousarray(pts_with_time)
+        raw_bytes = pts_with_time.tobytes()
+
+        msg = PointCloud2()
+        msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+        msg.header.frame_id = 'world'
+        msg.height = LIDAR_HEIGHT
+        msg.width = LIDAR_WIDTH
+        msg.is_dense = False
+        msg.is_bigendian = False
+        msg.fields = [
+            PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+            PointField(name='time', offset=12, datatype=PointField.FLOAT32, count=1),
+        ]
+        msg.point_step = 16
+        msg.row_step = 16 * LIDAR_WIDTH
+        msg.data = raw_bytes
+        self._pc_fixed_pub.publish(msg)
 
     def _publish_lidar_pose(self, stamp=None):
         from geometry_msgs.msg import PoseStamped
