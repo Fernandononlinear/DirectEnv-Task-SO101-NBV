@@ -187,24 +187,49 @@ class NbvPpoEnv(DirectRLEnv):
         tf_msg.transform.rotation.z = float(quat[3])
         self._tf_broadcaster.sendTransform(tf_msg)
 
-    def _publish_plant_tf(self, stamp=None):
+    def _publish_lidar_tf_real(self, stamp=None):
+        """
+        Publica world → lidar_frame usando la posición y orientación 
+        REALES del lidar (lidar.data.pos_w y lidar.data.quat_w).
+        """
         from geometry_msgs.msg import TransformStamped
-        if self._plant_tf_published:
-            return
+        
+        lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()
+        lidar_quat = self.lidar.data.quat_w[0].cpu().numpy()  # (w, x, y, z)
+        
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+        tf_msg.header.frame_id = 'world'
+        tf_msg.child_frame_id = 'lidar_frame'
+        tf_msg.transform.translation.x = float(lidar_pos[0])
+        tf_msg.transform.translation.y = float(lidar_pos[1])
+        tf_msg.transform.translation.z = float(lidar_pos[2])
+        # Isaac Lab (w,x,y,z) → ROS (x,y,z,w)
+        tf_msg.transform.rotation.x = float(lidar_quat[1])
+        tf_msg.transform.rotation.y = float(lidar_quat[2])
+        tf_msg.transform.rotation.z = float(lidar_quat[3])
+        tf_msg.transform.rotation.w = float(lidar_quat[0])
+        self._tf_broadcaster.sendTransform(tf_msg)
 
-        origin = self.scene.env_origins[0].cpu().numpy()
-        maiz_pos = self._plant_pos_w[0].cpu().numpy()
+    def _publish_plant_tf_dynamic(self, stamp=None):
+        """
+        Publica world → plant_frame con la posición REAL actual de la planta.
+        DEBE ser dinámico (no static) porque la planta se mueve en cada reset.
+        """
+        from geometry_msgs.msg import TransformStamped
+        
+        # Usar la posición real del env_0 (la que se usa para visualizar)
+        plant_pos = self._plant_pos_w[0].cpu().numpy()
+        
         tf_msg = TransformStamped()
         tf_msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
         tf_msg.header.frame_id = 'world'
         tf_msg.child_frame_id = 'plant_frame'
-        tf_msg.transform.translation.x = float(maiz_pos[0])
-        tf_msg.transform.translation.y = float(maiz_pos[1])
-        tf_msg.transform.translation.z = float(maiz_pos[2])
+        tf_msg.transform.translation.x = float(plant_pos[0])
+        tf_msg.transform.translation.y = float(plant_pos[1])
+        tf_msg.transform.translation.z = float(plant_pos[2])
         tf_msg.transform.rotation.w = 1.0
-        self._static_tf_broadcaster.sendTransform(tf_msg)
-        self._plant_tf_published = True
-        print(f"[ROS2] plant_frame publicado en world: x={maiz_pos[0]:.3f}, y={maiz_pos[1]:.3f}, z={maiz_pos[2]:.3f}")
+        self._tf_broadcaster.sendTransform(tf_msg)  # broadcaster DINÁMICO, no static
 
     def _setup_scene(self):
         sim_utils.spawn_ground_plane("/World/ground", sim_utils.GroundPlaneCfg())
@@ -340,12 +365,12 @@ class NbvPpoEnv(DirectRLEnv):
             try:
                 import rclpy.time
                 stamp = self._ros_node.get_clock().now().to_msg()
-                self._publish_robot_base_tf(stamp)
-                self._publish_lidar_tf(stamp)
-                self._publish_plant_tf(stamp)
+                self._publish_world_tf(stamp)           # world existe como raíz
+                self._publish_plant_tf_dynamic(stamp)   # world → plant_frame (dinámico)
+                self._publish_lidar_tf_real(stamp)      # world → lidar_frame (real)
                 self._publish_lidar_pose(stamp)
-                self._publish_organized_pointcloud(hits_w, stamp)
-                self._publish_fixed_pointcloud(hits_w, stamp)
+                self._publish_pointcloud_world(hits_w, stamp)   # en world frame
+                self._publish_cylinder_markers(stamp)
             except Exception as e:
                 print(f"[ROS2] Error publicando: {e}")
 
@@ -405,6 +430,68 @@ class NbvPpoEnv(DirectRLEnv):
         obs = seg_obs_flat
 
         return {"policy": obs}
+    
+    def _publish_pointcloud_world(self, hits_w, stamp=None):
+        """
+        Publica la nube directamente en world frame.
+        SIN transformación de coordenadas — hits_w ya está en world.
+        Esto elimina toda inconsistencia TF/datos.
+        """
+        from sensor_msgs.msg import PointCloud2, PointField
+        LIDAR_HEIGHT = 70
+        LIDAR_WIDTH = 192
+        total = LIDAR_HEIGHT * LIDAR_WIDTH
+
+        # hits_w[0] ya está en world coordinates — no transformar
+        pts = hits_w[0].cpu().numpy().astype(np.float32)
+
+        if pts.shape[0] < total:
+            pad = np.full((total - pts.shape[0], 3), np.nan, dtype=np.float32)
+            pts = np.vstack([pts, pad])
+        else:
+            pts = pts[:total]
+        pts[~np.isfinite(pts)] = np.nan
+
+        valid_count = np.isfinite(pts).all(axis=1).sum()
+        if valid_count < 10:
+            return
+
+        # Debug periódico
+        if self.common_step_counter % 100 == 0:
+            valid_pts = pts[np.isfinite(pts).all(axis=1)]
+            if len(valid_pts) > 0:
+                plant_pos = self._plant_pos_w[0].cpu().numpy()
+                lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()
+                centroid = valid_pts.mean(axis=0)
+                print(f"\n[PC WORLD] step={self.common_step_counter}")
+                print(f"  plant_pos world: {plant_pos}")
+                print(f"  lidar_pos world: {lidar_pos}")
+                print(f"  cloud centroid:  {centroid}")
+                print(f"  dist centroid→plant: {np.linalg.norm(centroid - plant_pos):.3f}m")
+
+        time_col = np.zeros((total, 1), dtype=np.float32)
+        for row in range(LIDAR_HEIGHT):
+            time_col[row * LIDAR_WIDTH:(row + 1) * LIDAR_WIDTH] = (row / (LIDAR_HEIGHT - 1)) * 0.020
+
+        pts_with_time = np.ascontiguousarray(np.concatenate([pts, time_col], axis=1))
+
+        msg = PointCloud2()
+        msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+        msg.header.frame_id = 'world'   # ← publicar en world, no en lidar_frame
+        msg.height = LIDAR_HEIGHT
+        msg.width = LIDAR_WIDTH
+        msg.is_dense = False
+        msg.is_bigendian = False
+        msg.fields = [
+            PointField(name='x', offset=0,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='y', offset=4,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='z', offset=8,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='time', offset=12, datatype=PointField.FLOAT32, count=1),
+        ]
+        msg.point_step = 16
+        msg.row_step = 16 * LIDAR_WIDTH
+        msg.data = pts_with_time.tobytes()
+        self._pc_pub.publish(msg)
 
     def _publish_organized_pointcloud(self, hits_w, stamp=None):
         from sensor_msgs.msg import PointCloud2, PointField
@@ -482,6 +569,17 @@ class NbvPpoEnv(DirectRLEnv):
         msg.data = raw_bytes
         self._pc_pub.publish(msg)
 
+    def _publish_world_tf(self, stamp=None):
+        """Publica world como raíz absoluta (identidad)"""
+        from geometry_msgs.msg import TransformStamped
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+        tf_msg.header.frame_id = 'world'
+        tf_msg.child_frame_id = 'world_anchor'  # dummy para que world exista
+        tf_msg.transform.rotation.w = 1.0
+        # No es necesario publicar world en sí, pero sí asegurarse
+        # de que plant_frame y lidar_frame son hijos directos de world
+
     def _publish_fixed_pointcloud(self, hits_w, stamp=None):
         """Publica nube en world frame (fija respecto al suelo) para visualización"""
         from sensor_msgs.msg import PointCloud2, PointField
@@ -543,6 +641,70 @@ class NbvPpoEnv(DirectRLEnv):
         pose_msg.pose.orientation.y = float(lidar_quat[2])
         pose_msg.pose.orientation.z = float(lidar_quat[3])
         self._pose_pub.publish(pose_msg)
+
+    def _publish_cylinder_markers(self, stamp=None):
+        """Publica marcadores ROS para todas las posiciones posibles del cilindro"""
+        from visualization_msgs.msg import Marker, MarkerArray
+        from builtin_interfaces.msg import Duration
+        
+        if not hasattr(self, '_cylinder_marker_pub'):
+            self._cylinder_marker_pub = self._ros_node.create_publisher(
+                MarkerArray, '/nbv/cylinder_positions', 10
+            )
+        
+        marker_array = MarkerArray()
+        origin = self.scene.env_origins[0].cpu().numpy()
+        
+        # Publicar todas las posiciones del cilindro como esferas
+        for i, pos_local in enumerate(self.cylinder_positions):
+            pos_world = pos_local + origin
+            
+            marker = Marker()
+            marker.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+            marker.header.frame_id = 'world'
+            marker.ns = 'cylinder_positions'
+            marker.id = i
+            marker.type = Marker.SPHERE
+            marker.action = Marker.ADD
+            marker.pose.position.x = float(pos_world[0])
+            marker.pose.position.y = float(pos_world[1])
+            marker.pose.position.z = float(pos_world[2])
+            marker.pose.orientation.w = 1.0
+            marker.scale.x = 0.08
+            marker.scale.y = 0.08
+            marker.scale.z = 0.08
+            marker.color.r = 1.0
+            marker.color.g = 0.5
+            marker.color.b = 0.0
+            marker.color.a = 0.4
+            marker.lifetime = Duration(sec=30)  # Persistir 30 segundos
+            marker_array.markers.append(marker)
+        
+        # Marcador para la posición actual del lidar
+        if hasattr(self, '_current_position_idx'):
+            current_pos = self.cylinder_positions[self._current_position_idx] + origin
+            marker = Marker()
+            marker.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+            marker.header.frame_id = 'world'
+            marker.ns = 'current_lidar_pos'
+            marker.id = 999
+            marker.type = Marker.SPHERE
+            marker.action = Marker.ADD
+            marker.pose.position.x = float(current_pos[0])
+            marker.pose.position.y = float(current_pos[1])
+            marker.pose.position.z = float(current_pos[2])
+            marker.pose.orientation.w = 1.0
+            marker.scale.x = 0.15
+            marker.scale.y = 0.15
+            marker.scale.z = 0.15
+            marker.color.r = 0.0
+            marker.color.g = 1.0
+            marker.color.b = 0.0
+            marker.color.a = 0.8
+            marker.lifetime = Duration(sec=30)
+            marker_array.markers.append(marker)
+        
+        self._cylinder_marker_pub.publish(marker_array)
 
     def _get_rewards(self) -> torch.Tensor:
         scale_step_penalty = self.cfg.rew_scale_alive
