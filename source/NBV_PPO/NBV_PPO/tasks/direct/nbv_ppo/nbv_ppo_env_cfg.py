@@ -19,7 +19,7 @@ from isaaclab.assets import RigidObjectCfg
 maiz = RigidObjectCfg(
     prim_path="/World/envs/env_.*/Maiz",
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/home/fondecyt/Documents/Modelos_isaaclab/Cornmodel_lowpoly.usd",
+        usd_path="/home/fondecyt/Documents/Modelos_isaaclab/maize_corn_plant.usd",
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             rigid_body_enabled=True,
             kinematic_enabled=True
@@ -30,27 +30,33 @@ maiz = RigidObjectCfg(
     ),
     init_state=RigidObjectCfg.InitialStateCfg(
         pos=(0.0, -4.95, 0.0),
-        rot=(1.0, 0.0, 0.0, 0.0)
+        rot=(0.7071, 0.7071, 0.0, 0.0)
     ),
 )
 
 
 MultiMeshRayCasterSensor = MultiMeshRayCasterCfg(
     prim_path="/World/envs/env_.*/Lidar",
-    mesh_prim_paths=["/World/envs/env_.*/Maiz"],
+    mesh_prim_paths=[
+        "/World/envs/env_.*/Maiz",
+        "/World/ground",
+        "/World/envs/env_.*/TestCube",
+        "/World/envs/env_.*/TestSphere",
+        "/World/envs/env_.*/TestCylinder",
+    ],
     update_period=0.02,
     max_distance=10.0,
     pattern_cfg=LidarPatternCfg(
         channels=70,
         vertical_fov_range=(-45, 45.0),
         horizontal_res=0.625,
-        horizontal_fov_range=(-60.0, 60.0),
+        horizontal_fov_range=(-180.0, 180.0),
     ),
     offset=RayCasterCfg.OffsetCfg(
         pos=(0.0, 0.0, 0.0),
         rot=(1.0, 0.0, 0.0, 0.0)
     ),
-    debug_vis=True,
+    debug_vis=False,
 )
 
 
@@ -65,12 +71,14 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
 
     # spaces
     action_space = 100
-    observation_space = 13440
+    # 70 channels × 575 cols = 40250 rayos
+    # (360°/0.625°=576, pero Isaac Lab excluye el extremo superior → 575)
+    observation_space = 40250
     state_space = 0
 
     # pointnet
     num_classes = 11
-    num_points_lidar = 144
+    num_points_lidar = 575  # columnas horizontales reales del LiDAR
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 240, render_interval=decimation)

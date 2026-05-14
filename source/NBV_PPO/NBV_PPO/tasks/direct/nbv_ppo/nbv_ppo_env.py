@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import torch
 from collections.abc import Sequence
 
@@ -27,6 +28,12 @@ from .nbv_ppo_env_cfg import NbvPpoEnvCfg
 class NbvPpoEnv(DirectRLEnv):
     cfg: NbvPpoEnvCfg
 
+    # LiDAR grid dimensions derived from cfg.
+    # 360° / 0.625° = 576, pero Isaac Lab excluye el extremo superior
+    # para evitar duplicar el rayo en ±180° → 575 columnas reales.
+    LIDAR_HEIGHT: int = 70
+    LIDAR_WIDTH: int = 575
+
     def __init__(self, cfg: NbvPpoEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
 
@@ -37,7 +44,11 @@ class NbvPpoEnv(DirectRLEnv):
         self._plant_pos_w = torch.zeros((self.num_envs, 3), device=self.device)
         self._plant_quat_w = torch.zeros((self.num_envs, 4), device=self.device)
         self._plant_pos_w[:, :] = torch.tensor(self._plant_offset, device=self.device)
-        self._plant_quat_w[:, :] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device)
+
+        # Usar rotación inicial del config
+        initial_rot = self.cfg.maiz_cfg.init_state.rot
+        self._plant_initial_quat = torch.tensor(initial_rot, dtype=torch.float32, device=self.device)
+        self._plant_quat_w[:, :] = self._plant_initial_quat
 
         print(f"El entorno se esta ejecutando en: {self.device}")
         self.seg_model = PointNetSegHead(
@@ -54,7 +65,31 @@ class NbvPpoEnv(DirectRLEnv):
         except Exception as e:
             print(f"ERROR cargando pesos: {e}")
 
+        # PointNet solo se usa para inferencia: eval() desactiva BatchNorm
+        # en modo entrenamiento, que falla con batch_size=1
+        self.seg_model.eval()
+
         self._generate_cylinder_positions()
+
+        # Solución 2: tracking de la posición INTENCIONAL del lidar
+        # (evita el lag de 1 step entre XFormPrim y lidar.data.pos_w)
+        self._intended_lidar_pos_w = np.tile(self.initial_position, (self.num_envs, 1))
+        self._intended_lidar_quat_w = np.tile([1.0, 0.0, 0.0, 0.0], (self.num_envs, 1))
+
+        # Directorio para snapshots del mapa nvblox.
+        # Must be inside the Docker-mounted volume: /home/fondecyt/workspaces/isaac_ros-dev
+        # (maps to /workspaces/isaac_ros-dev inside the container).
+        _ws_host = "/home/fondecyt/workspaces/isaac_ros-dev"
+        _ws_docker = "/workspaces/isaac_ros-dev"
+        self._map_save_dir  = f"{_ws_host}/nbv_maps/nvblox_snapshots"
+        self._ply_save_dir  = f"{_ws_host}/nbv_maps/nvblox_ply"
+        self._docker_map_dir = f"{_ws_docker}/nbv_maps/nvblox_snapshots"
+        self._docker_ply_dir = f"{_ws_docker}/nbv_maps/nvblox_ply"
+        os.makedirs(self._map_save_dir, exist_ok=True)
+        os.makedirs(self._ply_save_dir,  exist_ok=True)
+        self._map_save_interval = 500   # guardar mapa .nvblx y malla .ply cada N steps
+        self._save_map_client = None    # se inicializa en el bloque ROS
+        self._save_ply_client = None
 
         import omni.kit.app
         manager = omni.kit.app.get_app().get_extension_manager()
@@ -99,6 +134,20 @@ class NbvPpoEnv(DirectRLEnv):
             self._static_tf_broadcaster = StaticTransformBroadcaster(self._ros_node)
             self._plant_tf_published = False
             print("[ROS2] StaticTransformBroadcaster para plant_frame creado")
+
+            # Clientes para guardar el mapa/malla nvblox periódicamente
+            try:
+                from nvblox_msgs.srv import FilePath
+                self._save_map_client = self._ros_node.create_client(
+                    FilePath, '/nvblox_node/save_map'
+                )
+                self._save_ply_client = self._ros_node.create_client(
+                    FilePath, '/nvblox_node/save_ply'
+                )
+                print("[ROS2] Clientes save_map y save_ply creados")
+            except Exception as e:
+                print(f"[ROS2] save_map/save_ply no disponibles (nvblox_msgs no instalado?): {e}")
+                self._save_ply_client = None
 
             self._ros_thread = threading.Thread(
                 target=rclpy.spin,
@@ -146,9 +195,14 @@ class NbvPpoEnv(DirectRLEnv):
             else:
                 return np.array([0.0, 0.0, 1.0, 0.0])
 
+        # Quat de rotación mínima de forward → direction.
+        # w = cos(θ/2), |xyz| = sin(θ/2). Antes se usaba w como magnitud de xyz,
+        # lo que producía quats no normalizados (Isaac Lab los normalizaba
+        # forzando una rotación equivocada → sensor apuntaba hacia abajo).
         cross_norm = np.linalg.norm(cross)
-        w = np.sqrt((1 + dot) * 2) / 2
-        xyz = cross / cross_norm * w
+        w = np.sqrt((1 + dot) / 2)
+        xyz_mag = np.sqrt(max(0.0, (1 - dot) / 2))
+        xyz = cross / cross_norm * xyz_mag
         return np.array([w, xyz[0], xyz[1], xyz[2]])
 
     def _publish_robot_base_tf(self, stamp=None):
@@ -189,14 +243,37 @@ class NbvPpoEnv(DirectRLEnv):
 
     def _publish_lidar_tf_real(self, stamp=None):
         """
-        Publica world → lidar_frame usando la posición y orientación 
-        REALES del lidar (lidar.data.pos_w y lidar.data.quat_w).
+        Publica world → lidar_frame usando lidar.data.pos_w (posición real del sensor).
+        Crítico: debe coincidir con el origen real de los raycasts (hits_w se computa
+        desde lidar.data.pos_w), de lo contrario nvblox integra puntos con TF incorrecto.
         """
         from geometry_msgs.msg import TransformStamped
-        
-        lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()
+
+        # Usar pos_w/quat_w real del sensor (misma fuente que hits_w)
+        lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()   # (x, y, z)
         lidar_quat = self.lidar.data.quat_w[0].cpu().numpy()  # (w, x, y, z)
-        
+
+        # DEBUG: comparar quat real vs intentado para detectar desfase de 180°
+        if self.common_step_counter % 50 == 0:
+            intended_q = self._intended_lidar_quat_w[0]
+            intended_p = self._intended_lidar_pos_w[0]
+            plant_p = self._plant_pos_w[0].cpu().numpy()
+            # Vector sensor→plant esperado (en world)
+            v = plant_p - lidar_pos
+            v = v / (np.linalg.norm(v) + 1e-8)
+            # Aplicar quat real al eje +X local para ver hacia dónde mira
+            qw, qx, qy, qz = lidar_quat
+            # Rotar (1,0,0) por quat: forward = q * (1,0,0) * q^-1
+            fwd_x = 1 - 2*(qy*qy + qz*qz)
+            fwd_y = 2*(qx*qy + qw*qz)
+            fwd_z = 2*(qx*qz - qw*qy)
+            fwd = np.array([fwd_x, fwd_y, fwd_z])
+            print(f"[TF DBG step={self.common_step_counter}] "
+                  f"pos_real={lidar_pos.round(2)} pos_intended={intended_p.round(2)} "
+                  f"quat_real={lidar_quat.round(2)} quat_intended={intended_q.round(2)} "
+                  f"fwd_local+X={fwd.round(2)} expected→plant={v.round(2)} "
+                  f"dot={np.dot(fwd, v):+.2f}")
+
         tf_msg = TransformStamped()
         tf_msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
         tf_msg.header.frame_id = 'world'
@@ -204,7 +281,7 @@ class NbvPpoEnv(DirectRLEnv):
         tf_msg.transform.translation.x = float(lidar_pos[0])
         tf_msg.transform.translation.y = float(lidar_pos[1])
         tf_msg.transform.translation.z = float(lidar_pos[2])
-        # Isaac Lab (w,x,y,z) → ROS (x,y,z,w)
+        # Isaac Lab quat: (w, x, y, z) → ROS (x, y, z, w)
         tf_msg.transform.rotation.x = float(lidar_quat[1])
         tf_msg.transform.rotation.y = float(lidar_quat[2])
         tf_msg.transform.rotation.z = float(lidar_quat[3])
@@ -239,14 +316,60 @@ class NbvPpoEnv(DirectRLEnv):
         import copy
         maiz_spawn_cfg = copy.deepcopy(self.cfg.maiz_cfg)
         maiz_spawn_cfg.prim_path = "/World/envs/env_0/Maiz"
-        maiz_spawn_cfg.spawn.func("/World/envs/env_0/Maiz", maiz_spawn_cfg.spawn, translation=(0.0, 3.5, 0.0))
+        initial_rot = self.cfg.maiz_cfg.init_state.rot  # (w, x, y, z)
+        maiz_spawn_cfg.spawn.func(
+            "/World/envs/env_0/Maiz", maiz_spawn_cfg.spawn,
+            translation=(0.0, 3.5, 0.0),
+            orientation=initial_rot,
+        )
+
+        # Formas geométricas simples para validar que nvblox genera mesh correctamente.
+        # SIN rigid_props → cuerpos estáticos (no kinematic), sus posiciones las fija
+        # el USD stage y no entran en el tracking kinematic de _mesh_positions_w del lidar.
+        _shape_col = sim_utils.CollisionPropertiesCfg(collision_enabled=True)
+
+        _cube_cfg = sim_utils.CuboidCfg(
+            size=(0.4, 0.4, 0.6),
+            collision_props=_shape_col,
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.8, 0.2, 0.2)),
+        )
+        _cube_cfg.func("/World/envs/env_0/TestCube", _cube_cfg, translation=(-0.8, 3.5, 0.3))
+
+        _sphere_cfg = sim_utils.SphereCfg(
+            radius=0.3,
+            collision_props=_shape_col,
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.2, 0.8, 0.2)),
+        )
+        _sphere_cfg.func("/World/envs/env_0/TestSphere", _sphere_cfg, translation=(0.8, 3.5, 0.3))
+
+        _cyl_cfg = sim_utils.CylinderCfg(
+            radius=0.15, height=0.7, axis="Z",
+            collision_props=_shape_col,
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.2, 0.2, 0.8)),
+        )
+        _cyl_cfg.func("/World/envs/env_0/TestCylinder", _cyl_cfg, translation=(0.0, 4.5, 0.35))
 
         prim_utils.create_prim("/World/envs/env_0/Lidar", "Xform")
+
+        # SIN RigidBodyAPI: el sensor usará XFormPrimView (USD) como fallback.
+        # Con RigidBodyAPI el sensor usaría RigidBodyView (PhysX), pero
+        # set_world_poses(usd=True) solo actualiza USD, no PhysX → posición incorrecta.
 
         self.scene.clone_environments(copy_from_source=False)
 
         self.lidar = self.cfg.sensor_cfg.class_type(self.cfg.sensor_cfg)
         self.scene.sensors["ray_caster"] = self.lidar
+
+        # Cache de XFormPrim por env. reset_xform_properties=False es obligatorio:
+        # sin él el constructor limpia las propiedades de transformación del prim.
+        self._lidar_xforms = [
+            XFormPrim(f"/World/envs/env_{i}/Lidar", reset_xform_properties=False)
+            for i in range(self.cfg.scene.num_envs)
+        ]
+        self._maiz_xforms = [
+            XFormPrim(f"/World/envs/env_{i}/Maiz", reset_xform_properties=False)
+            for i in range(self.cfg.scene.num_envs)
+        ]
 
         marker_cfg = VisualizationMarkersCfg(
             prim_path="/Visuals/NBV_Markers",
@@ -291,11 +414,15 @@ class NbvPpoEnv(DirectRLEnv):
 
             quat = self._compute_look_at_quat(direction)
 
-            XFormPrim(
-                f"/World/envs/env_{env_idx}/Lidar",
-                positions=torch.tensor(world_pos, dtype=torch.float32, device=self.device).unsqueeze(0),
-                orientations=torch.tensor(quat, dtype=torch.float32, device=self.device).unsqueeze(0)
+            # set_world_poses() funciona con kinematic rigid body → actualiza PhysX
+            self._lidar_xforms[env_idx].set_world_poses(
+                positions=torch.tensor(world_pos, dtype=torch.float32).unsqueeze(0),
+                orientations=torch.tensor(quat, dtype=torch.float32).unsqueeze(0),
             )
+
+            # Registrar posición intencional para TF correcto
+            self._intended_lidar_pos_w[env_idx] = world_pos
+            self._intended_lidar_quat_w[env_idx] = quat
 
             self._current_position_idx = pos_idx
 
@@ -329,8 +456,8 @@ class NbvPpoEnv(DirectRLEnv):
         lidar_pos = self.lidar.data.pos_w.unsqueeze(1)
         lidar_local = hits_w - lidar_pos
 
-        # Process PointNet in batches to avoid OOM
-        batch_size = 2
+        # batch_size=1 con FOV 360° (40320 puntos) para evitar OOM
+        batch_size = 1
         all_seg_results = []
         for i in range(0, self.num_envs, batch_size):
             end_idx = min(i + batch_size, self.num_envs)
@@ -352,14 +479,20 @@ class NbvPpoEnv(DirectRLEnv):
         seg_results = torch.cat(all_seg_results, dim=0)
         self.clases_predichas = seg_results.clone()
 
-        if self.common_step_counter % 100 == 0:
-            print(f"hits_w sample: {hits_w[0, :3].cpu().numpy()}")
-            print(f"lidar_pos: {lidar_pos[0, 0].cpu().numpy()}")
-            print(f"[DEBUG] lidar_pos env_0: {self.lidar.data.pos_w[0].cpu().numpy()}")
+        # Freq=7: primo que no divide 25 (steps/episodio) → siempre captura mid-episodio
+        if self.common_step_counter % 7 == 0:
+            lidar_sensor_pos = self.lidar.data.pos_w[0].cpu().numpy()
+            lidar_intended_pos = self._intended_lidar_pos_w[0]
             origin_debug = self.scene.env_origins[0].cpu().numpy()
-            print(f"[DEBUG] maiz pos env_0:  {self._plant_pos_w[0].cpu().numpy()}")
-            print(f"[DEBUG] env_0 origin:    {origin_debug}")
-            print(f"[DEBUG] rayos validos:   {torch.isfinite(hits_w[0]).all(dim=-1).sum()}/13440")
+            total_rays = self.LIDAR_HEIGHT * self.LIDAR_WIDTH
+            valid_rays = torch.isfinite(hits_w[0]).all(dim=-1).sum()
+            ep_step = self.movement_count_buf[0].item()
+            print(
+                f"[DBG step={self.common_step_counter:5d} ep_step={ep_step:2d}] "
+                f"sensor={lidar_sensor_pos.round(2)} "
+                f"intended={lidar_intended_pos.round(2)} "
+                f"valid={valid_rays}/{total_rays}"
+            )
 
         if self._ros_enabled:
             try:
@@ -427,6 +560,13 @@ class NbvPpoEnv(DirectRLEnv):
 
         seg_obs_flat = (seg_results.float() / (self.cfg.num_classes - 1.0)).view(self.num_envs, -1)
 
+        # Guardar snapshot del mapa (.nvblx) y malla (.ply) cada N steps
+        if (self._ros_enabled
+                and self.common_step_counter > 0
+                and self.common_step_counter % self._map_save_interval == 0):
+            self._save_nvblox_map(self.common_step_counter)
+            self._save_nvblox_ply(self.common_step_counter)
+
         obs = seg_obs_flat
 
         return {"policy": obs}
@@ -436,18 +576,22 @@ class NbvPpoEnv(DirectRLEnv):
         Publica la nube directamente en world frame.
         SIN transformación de coordenadas — hits_w ya está en world.
         Esto elimina toda inconsistencia TF/datos.
+
+        nvblox requiere que lidar_width sea par. El raycaster produce 575 columnas
+        (impar), así que se añade 1 columna NaN al final de cada fila → 576 columnas.
+        Los NaN son ignorados por nvblox (profundidad inválida).
         """
         from sensor_msgs.msg import PointCloud2, PointField
-        LIDAR_HEIGHT = 70
-        LIDAR_WIDTH = 192
-        total = LIDAR_HEIGHT * LIDAR_WIDTH
+        LIDAR_HEIGHT = self.LIDAR_HEIGHT   # 70
+        LIDAR_WIDTH  = self.LIDAR_WIDTH    # 575 (real raycaster columns)
+        PUB_WIDTH    = LIDAR_WIDTH + 1     # 576 (even, required by nvblox Lidar model)
+        total        = LIDAR_HEIGHT * LIDAR_WIDTH
 
-        # hits_w[0] ya está en world coordinates — no transformar
+        # hits_w[0] ya está en world coordinates
         pts = hits_w[0].cpu().numpy().astype(np.float32)
 
         if pts.shape[0] < total:
-            pad = np.full((total - pts.shape[0], 3), np.nan, dtype=np.float32)
-            pts = np.vstack([pts, pad])
+            pts = np.vstack([pts, np.full((total - pts.shape[0], 3), np.nan, dtype=np.float32)])
         else:
             pts = pts[:total]
         pts[~np.isfinite(pts)] = np.nan
@@ -456,47 +600,60 @@ class NbvPpoEnv(DirectRLEnv):
         if valid_count < 10:
             return
 
-        # Debug periódico
+        # Debug periódico (usa pts originales antes del padding)
         if self.common_step_counter % 100 == 0:
             valid_pts = pts[np.isfinite(pts).all(axis=1)]
             if len(valid_pts) > 0:
                 plant_pos = self._plant_pos_w[0].cpu().numpy()
                 lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()
-                centroid = valid_pts.mean(axis=0)
+                centroid  = valid_pts.mean(axis=0)
                 print(f"\n[PC WORLD] step={self.common_step_counter}")
                 print(f"  plant_pos world: {plant_pos}")
                 print(f"  lidar_pos world: {lidar_pos}")
                 print(f"  cloud centroid:  {centroid}")
                 print(f"  dist centroid→plant: {np.linalg.norm(centroid - plant_pos):.3f}m")
 
-        time_col = np.zeros((total, 1), dtype=np.float32)
-        for row in range(LIDAR_HEIGHT):
-            time_col[row * LIDAR_WIDTH:(row + 1) * LIDAR_WIDTH] = (row / (LIDAR_HEIGHT - 1)) * 0.020
+        # Alineación Isaac Lab ↔ nvblox:
+        #  - Azimuth: ambos usan col 0 = -π (atrás). Sin roll necesario una vez
+        #    arreglado _compute_look_at_quat (antes producía quat no normalizado
+        #    → sensor mal orientado → el roll compensaba accidentalmente).
+        #  - Elevación: IL row 0 = -45° (abajo), nvblox row 0 = +elev_max (arriba).
+        pts_2d = pts.reshape(LIDAR_HEIGHT, LIDAR_WIDTH, 3)
+        pts_2d = pts_2d[::-1, :, :]                      # flip vertical (rows)
+        nan_col  = np.full((LIDAR_HEIGHT, 1, 3), np.nan, dtype=np.float32)
+        pts_pub  = np.ascontiguousarray(
+            np.concatenate([pts_2d, nan_col], axis=1).reshape(-1, 3)
+        )  # shape [70*576, 3]
 
-        pts_with_time = np.ascontiguousarray(np.concatenate([pts, time_col], axis=1))
+        pub_total = LIDAR_HEIGHT * PUB_WIDTH
+        time_col = np.zeros((pub_total, 1), dtype=np.float32)
+        for row in range(LIDAR_HEIGHT):
+            time_col[row * PUB_WIDTH:(row + 1) * PUB_WIDTH] = (row / (LIDAR_HEIGHT - 1)) * 0.020
+
+        pts_with_time = np.ascontiguousarray(np.concatenate([pts_pub, time_col], axis=1))
 
         msg = PointCloud2()
         msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
-        msg.header.frame_id = 'world'   # ← publicar en world, no en lidar_frame
+        msg.header.frame_id = 'world'
         msg.height = LIDAR_HEIGHT
-        msg.width = LIDAR_WIDTH
+        msg.width  = PUB_WIDTH    # 576
         msg.is_dense = False
         msg.is_bigendian = False
         msg.fields = [
-            PointField(name='x', offset=0,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='y', offset=4,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='z', offset=8,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='x',    offset=0,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='y',    offset=4,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='z',    offset=8,  datatype=PointField.FLOAT32, count=1),
             PointField(name='time', offset=12, datatype=PointField.FLOAT32, count=1),
         ]
         msg.point_step = 16
-        msg.row_step = 16 * LIDAR_WIDTH
+        msg.row_step   = 16 * PUB_WIDTH
         msg.data = pts_with_time.tobytes()
         self._pc_pub.publish(msg)
 
     def _publish_organized_pointcloud(self, hits_w, stamp=None):
         from sensor_msgs.msg import PointCloud2, PointField
-        LIDAR_HEIGHT = 70
-        LIDAR_WIDTH = 192
+        LIDAR_HEIGHT = self.LIDAR_HEIGHT
+        LIDAR_WIDTH = self.LIDAR_WIDTH
         total = LIDAR_HEIGHT * LIDAR_WIDTH
 
         lidar_pos_w = self.lidar.data.pos_w[0]
@@ -583,8 +740,8 @@ class NbvPpoEnv(DirectRLEnv):
     def _publish_fixed_pointcloud(self, hits_w, stamp=None):
         """Publica nube en world frame (fija respecto al suelo) para visualización"""
         from sensor_msgs.msg import PointCloud2, PointField
-        LIDAR_HEIGHT = 70
-        LIDAR_WIDTH = 192
+        LIDAR_HEIGHT = self.LIDAR_HEIGHT
+        LIDAR_WIDTH = self.LIDAR_WIDTH
         total = LIDAR_HEIGHT * LIDAR_WIDTH
 
         # hits_w ya está en world frame
@@ -706,6 +863,79 @@ class NbvPpoEnv(DirectRLEnv):
         
         self._cylinder_marker_pub.publish(marker_array)
 
+    _DOCKER_CONTAINER = "isaac_ros_dev_custom_container"
+
+    @staticmethod
+    def _ros2_docker_call(service: str, srv_type: str, docker_path: str,
+                          container: str, timeout: float = 15.0) -> tuple[bool, str]:
+        """Call a ROS2 service inside the Docker container via docker exec.
+
+        Uses RMW_IMPLEMENTATION=rmw_cyclonedds_cpp to avoid FastRTPS RTPS_READER_HISTORY
+        payload-size mismatch errors when talking to the nvblox FastRTPS service server.
+        """
+        import subprocess
+        yaml_arg = '{' + f'file_path: "{docker_path}"' + '}'
+        shell_cmd = (
+            f'source /opt/ros/humble/setup.bash 2>/dev/null || '
+            f'source /opt/ros/jazzy/setup.bash 2>/dev/null; '
+            f"RMW_IMPLEMENTATION=rmw_cyclonedds_cpp "
+            f"ros2 service call {service} {srv_type} '{yaml_arg}'"
+        )
+        result = subprocess.run(
+            ['docker', 'exec', container, 'bash', '-c', shell_cmd],
+            capture_output=True, text=True, timeout=timeout
+        )
+        return result.returncode == 0, (result.stdout + result.stderr).strip()
+
+    def _save_nvblox_map(self, step: int) -> None:
+        """Calls /nvblox_node/save_map via docker exec (nvblox_msgs only in container)."""
+        if not self._ros_enabled:
+            return
+
+        docker_path = f"{self._docker_map_dir}/step_{step:06d}.nvblx"
+
+        def _call():
+            try:
+                ok, out = self._ros2_docker_call(
+                    '/nvblox_node/save_map',
+                    'nvblox_msgs/srv/FilePath',
+                    docker_path,
+                    self._DOCKER_CONTAINER
+                )
+                if ok:
+                    print(f"[NVBLOX] Mapa guardado: {docker_path}")
+                else:
+                    print(f"[NVBLOX] Error save_map (step {step}): {out[-300:]}")
+            except Exception as e:
+                print(f"[NVBLOX] Error en _save_nvblox_map: {e}")
+
+        threading.Thread(target=_call, daemon=True).start()
+
+    def _save_nvblox_ply(self, step: int) -> None:
+        """Calls /nvblox_node/save_ply via docker exec (nvblox_msgs only in container)."""
+        if not self._ros_enabled:
+            return
+
+        docker_path = f"{self._docker_ply_dir}/mesh_step_{step:06d}.ply"
+        print(f"[NVBLOX] Solicitando PLY step {step} → {docker_path}")
+
+        def _call():
+            try:
+                ok, out = self._ros2_docker_call(
+                    '/nvblox_node/save_ply',
+                    'nvblox_msgs/srv/FilePath',
+                    docker_path,
+                    self._DOCKER_CONTAINER
+                )
+                if ok:
+                    print(f"[NVBLOX] PLY guardado: {docker_path}")
+                else:
+                    print(f"[NVBLOX] Error save_ply (step {step}): {out[-300:]}")
+            except Exception as e:
+                print(f"[NVBLOX] Error en _save_nvblox_ply: {e}")
+
+        threading.Thread(target=_call, daemon=True).start()
+
     def _get_rewards(self) -> torch.Tensor:
         scale_step_penalty = self.cfg.rew_scale_alive
         scale_points_seen = self.cfg.rew_scale_points
@@ -741,60 +971,60 @@ class NbvPpoEnv(DirectRLEnv):
 
         super()._reset_idx(env_ids)
 
-        rand_radius = 1.0
-        rand_height = 0.5
-        rand_yaw_range = np.pi
-
-        theta = torch.rand(len(env_ids), device=self.device) * 2 * np.pi
-        r = torch.rand(len(env_ids), device=self.device) * rand_radius
-        dz = (torch.rand(len(env_ids), device=self.device) - 0.5) * rand_height
-
-        rand_offset = torch.zeros((len(env_ids), 3), device=self.device)
-        rand_offset[:, 0] = r * torch.cos(theta)
-        rand_offset[:, 1] = r * torch.sin(theta)
-        rand_offset[:, 2] = dz
-
+        # Planta en posición fija: env_origin + offset constante.
+        # No se randomiza XY/Z para que nvblox acumule scans del mismo objeto
+        # en la misma posición del mundo entre episodios.
         base_plant_pos = torch.tensor(self._plant_offset, device=self.device)
-        new_plant_pos = self.scene.env_origins[env_ids] + base_plant_pos + rand_offset
+        new_plant_pos = self.scene.env_origins[env_ids] + base_plant_pos
 
-        yaw = (torch.rand(len(env_ids), device=self.device) * 2 - 1) * rand_yaw_range
-        new_plant_quat = quat_from_euler_xyz(torch.zeros_like(yaw), torch.zeros_like(yaw), yaw)
+        # Orientación fija — sin randomización de yaw.
+        # Con yaw aleatorio nvblox acumula TSDF de distintas orientaciones de la planta
+        # en world frame → el mapa queda borroso/incompleto. La planta debe estar
+        # siempre en la misma orientación para que la TSDF sea coherente entre episodios.
+        new_plant_quat = self._plant_initial_quat.unsqueeze(0).repeat(len(env_ids), 1)
 
         if self.common_step_counter == 0:
             for i, env_idx in enumerate(env_ids):
-                print(f"Env {env_idx}: pos={new_plant_pos[i].cpu().numpy()}, yaw={yaw[i].item():.3f}")
+                print(f"Env {env_idx}: pos={new_plant_pos[i].cpu().numpy()}, yaw=0.0 (fixed)")
 
         for i, env_idx in enumerate(env_ids):
-            XFormPrim(
-                f"/World/envs/env_{env_idx}/Maiz",
-                positions=new_plant_pos[i:i+1],
-                orientations=new_plant_quat[i:i+1]
+            self._maiz_xforms[env_idx].set_world_poses(
+                positions=new_plant_pos[i:i+1].cpu(),
+                orientations=new_plant_quat[i:i+1].cpu(),
             )
 
         self._plant_pos_w[env_ids] = new_plant_pos
         self._plant_quat_w[env_ids] = new_plant_quat
 
-        mesh_offset = self.lidar.mesh_offsets.get("/World/envs/env_.*/Maiz/.*", None)
+        # Solo actualizar el slice del Maiz en _mesh_positions_w (shape [envs, total_meshes, 3]).
+        # El Maiz es el primer entry en mesh_prim_paths → índice 0.
+        # Usar broadcast a toda la dim-1 sobreescribía las posiciones de los demás meshes
+        # (ground, TestCube, TestSphere, TestCylinder) con la posición de la planta.
+        maiz_prim_expr = "/World/envs/env_.*/Maiz"
+        n_maiz = self.lidar._num_meshes_per_env.get(maiz_prim_expr, 1)
+        mesh_offset = self.lidar.mesh_offsets.get(maiz_prim_expr, None)
         if mesh_offset is not None:
-            mesh_pos_offset, mesh_ori_offset = mesh_offset
+            mesh_pos_offset, _ = mesh_offset
             if mesh_pos_offset.dim() == 2:
                 mesh_pos_offset = mesh_pos_offset[0]
-                mesh_ori_offset = mesh_ori_offset[0]
             mesh_pos_world = new_plant_pos + mesh_pos_offset.to(self.device)
-            self.lidar._mesh_positions_w[env_ids] = mesh_pos_world.unsqueeze(1)
         else:
-            self.lidar._mesh_positions_w[env_ids] = new_plant_pos.unsqueeze(1)
+            mesh_pos_world = new_plant_pos
+        self.lidar._mesh_positions_w[env_ids, 0:n_maiz] = mesh_pos_world.unsqueeze(1).expand(-1, n_maiz, -1)
 
         init_pos = torch.tensor(self.initial_position, device=self.device) + self.scene.env_origins[env_ids]
-        
+
         for i, env_idx in enumerate(env_ids):
             direction = -(init_pos[i].cpu().numpy() - self._plant_pos_w[env_idx].cpu().numpy())
             quat = self._compute_look_at_quat(direction)
-            
-            XFormPrim(
-                f"/World/envs/env_{env_idx}/Lidar",
-                positions=init_pos[i:i+1],
-                orientations=torch.tensor(quat, dtype=torch.float32, device=self.device).unsqueeze(0)
+
+            self._lidar_xforms[env_idx].set_world_poses(
+                positions=init_pos[i:i+1].cpu(),
+                orientations=torch.tensor(quat, dtype=torch.float32).unsqueeze(0),
             )
+
+            # Actualizar posición intencional en reset
+            self._intended_lidar_pos_w[env_idx] = init_pos[i].cpu().numpy()
+            self._intended_lidar_quat_w[env_idx] = quat
 
         self.movement_count_buf[env_ids] = 0
