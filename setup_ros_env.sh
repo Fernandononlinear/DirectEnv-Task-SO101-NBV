@@ -63,3 +63,7 @@ export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 
 echo "🚀 Entorno optimizado: Usando rclpy interno de Isaac Sim (Python 3.11)"
+
+# 4. Force FastDDS to use UDP-only (disable SHM transport which fails silently on same host)
+export FASTRTPS_DEFAULT_PROFILES_FILE=/home/fondecyt/fastdds_udp_only.xml
+echo "   FASTRTPS_DEFAULT_PROFILES_FILE=$FASTRTPS_DEFAULT_PROFILES_FILE"

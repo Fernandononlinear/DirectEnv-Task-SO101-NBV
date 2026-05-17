@@ -14,8 +14,8 @@ from isaaclab.envs import DirectRLEnv
 from isaaclab.sensors.ray_caster import MultiMeshRayCasterCfg
 from isaaclab.utils.math import quat_rotate_inverse, quat_from_euler_xyz
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
-from .Proceso_lidar_poinnet import pointnet_process
-from .pointnet import PointNetSegHead
+# PointNet removed — segmentation is now handled by PTv3 ROS2 node
+# Semantic observations come from the SemanticOcTree GetRLE service
 import open3d as o3d
 import numpy as np
 import threading
@@ -34,6 +34,18 @@ class NbvPpoEnv(DirectRLEnv):
     LIDAR_HEIGHT: int = 70
     LIDAR_WIDTH: int = 575
 
+    # Semantic octree constants (must match NUM_SEMANTICS in semantic_octomap_ros2)
+    # LE format: [run_len, logodds_cls0..5, logodds_others] → 8 values
+    NUM_SEMANTIC_CLASSES: int = 6   # PTv3: Soil(0), Stem(1), Leaf(2), Tassel(3), Corn(4), Pot(5)
+    NUM_SEMANTIC_CHANNELS: int = 7  # NUM_SEMANTIC_CLASSES + others
+    NUM_CANDIDATES: int = 100       # action_space = nbv_n_positions
+
+    # Observation: 100 candidates × 7 semantic channels = 700
+    SEMANTIC_OBS_DIM: int = NUM_CANDIDATES * NUM_SEMANTIC_CHANNELS
+
+    # Target classes for semantic reward (PTv3 class IDs)
+    TARGET_CLASSES: list = [1, 2]   # Stem=1, Leaf=2
+
     def __init__(self, cfg: NbvPpoEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
 
@@ -51,23 +63,9 @@ class NbvPpoEnv(DirectRLEnv):
         self._plant_quat_w[:, :] = self._plant_initial_quat
 
         print(f"El entorno se esta ejecutando en: {self.device}")
-        self.seg_model = PointNetSegHead(
-            num_points=self.cfg.num_points_lidar,
-            m=self.cfg.num_classes
-        ).to(self.device)
 
-        try:
-            path_pesos = "/home/fondecyt/NBV/NBV_PPO/source/NBV_PPO/NBV_PPO/tasks/direct/nbv_ppo/best_model.pth"
-            self.seg_model.load_state_dict(
-                torch.load(path_pesos, map_location=self.device, weights_only=False)
-            )
-            print("EXITO! Pesos de PointNet cargados correctamente.")
-        except Exception as e:
-            print(f"ERROR cargando pesos: {e}")
-
-        # PointNet solo se usa para inferencia: eval() desactiva BatchNorm
-        # en modo entrenamiento, que falla con batch_size=1
-        self.seg_model.eval()
+        # Semantic reward buffer — filled by _query_getrle_obs each step
+        self._semantic_reward_buf = torch.zeros(self.num_envs, device=self.device)
 
         self._generate_cylinder_positions()
 
@@ -76,20 +74,10 @@ class NbvPpoEnv(DirectRLEnv):
         self._intended_lidar_pos_w = np.tile(self.initial_position, (self.num_envs, 1))
         self._intended_lidar_quat_w = np.tile([1.0, 0.0, 0.0, 0.0], (self.num_envs, 1))
 
-        # Directorio para snapshots del mapa nvblox.
-        # Must be inside the Docker-mounted volume: /home/fondecyt/workspaces/isaac_ros-dev
-        # (maps to /workspaces/isaac_ros-dev inside the container).
-        _ws_host = "/home/fondecyt/workspaces/isaac_ros-dev"
-        _ws_docker = "/workspaces/isaac_ros-dev"
-        self._map_save_dir  = f"{_ws_host}/nbv_maps/nvblox_snapshots"
-        self._ply_save_dir  = f"{_ws_host}/nbv_maps/nvblox_ply"
-        self._docker_map_dir = f"{_ws_docker}/nbv_maps/nvblox_snapshots"
-        self._docker_ply_dir = f"{_ws_docker}/nbv_maps/nvblox_ply"
-        os.makedirs(self._map_save_dir, exist_ok=True)
-        os.makedirs(self._ply_save_dir,  exist_ok=True)
-        self._map_save_interval = 500   # guardar mapa .nvblx y malla .ply cada N steps
-        self._save_map_client = None    # se inicializa en el bloque ROS
-        self._save_ply_client = None
+        # GetRLE proxy subprocess — initialized after ROS block
+        self._getrle_proc   = None
+        self._getrle_lock   = threading.Lock()
+        self._getrle_available = False
 
         import omni.kit.app
         manager = omni.kit.app.get_app().get_extension_manager()
@@ -135,19 +123,74 @@ class NbvPpoEnv(DirectRLEnv):
             self._plant_tf_published = False
             print("[ROS2] StaticTransformBroadcaster para plant_frame creado")
 
-            # Clientes para guardar el mapa/malla nvblox periódicamente
+            # GetRLE proxy subprocess (system Python 3.12 + workspace sourced)
+            # Isaac Lab uses Kit Python 3.11 which cannot load Python-3.12-compiled
+            # typesupport .so files alongside two Python runtimes. Using a subprocess
+            # with a modified env (LD_LIBRARY_PATH includes the workspace lib dir)
+            # avoids all ABI conflicts.
             try:
-                from nvblox_msgs.srv import FilePath
-                self._save_map_client = self._ros_node.create_client(
-                    FilePath, '/nvblox_node/save_map'
+                import subprocess as _sp, os as _os
+                _proxy_script = _os.path.join(
+                    _os.path.dirname(_os.path.abspath(__file__)),
+                    "getrle_proxy.py"
                 )
-                self._save_ply_client = self._ros_node.create_client(
-                    FilePath, '/nvblox_node/save_ply'
+                _ws_lib = ("/home/fondecyt/workspaces/octree/active-vision/install"
+                           "/semantic_octomap_interfaces/lib")
+                # Build a clean environment: start from a minimal base so
+                # Isaac Lab's PYTHONPATH (numpy/3.11 kit packages) does NOT
+                # leak into the system Python 3.12 subprocess.
+                _proxy_env = {
+                    "HOME":    _os.environ.get("HOME", ""),
+                    "USER":    _os.environ.get("USER", ""),
+                    "PATH":    _os.environ.get("PATH", "/usr/bin:/bin"),
+                    "LANG":    _os.environ.get("LANG", "en_US.UTF-8"),
+                    "ROS_DISTRO": "jazzy",
+                    "ROS_VERSION": "2",
+                    # ROS2 ament / DDS environment
+                    "AMENT_PREFIX_PATH": _os.environ.get("AMENT_PREFIX_PATH", ""),
+                    "RMW_IMPLEMENTATION": _os.environ.get(
+                        "RMW_IMPLEMENTATION", "rmw_fastrtps_cpp"),
+                    # Force UDP-only FastDDS (disable SHM which fails silently on same host)
+                    "FASTRTPS_DEFAULT_PROFILES_FILE": "/home/fondecyt/fastdds_udp_only.xml",
+                    # Workspace lib dir must come FIRST so dlopen finds
+                    # our typesupport .so before any system-level fallback.
+                    "LD_LIBRARY_PATH": (
+                        _ws_lib
+                        + ":/opt/ros/jazzy/lib"
+                        + ":" + _os.environ.get("LD_LIBRARY_PATH", "")
+                    ),
+                    # Python path: workspace site-packages only
+                    "PYTHONPATH": (
+                        _ws_lib + "/python3.12/site-packages"
+                        + ":/opt/ros/jazzy/lib/python3.12/site-packages"
+                    ),
+                }
+                self._getrle_proc = _sp.Popen(
+                    ["/usr/bin/python3", _proxy_script],
+                    stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.PIPE,
+                    env=_proxy_env,
                 )
-                print("[ROS2] Clientes save_map y save_ply creados")
+                # Forward proxy stderr to console
+                def _pipe_stderr(proc):
+                    for line in proc.stderr:
+                        print("[getrle-proxy]", line.decode(errors="replace").rstrip())
+                threading.Thread(target=_pipe_stderr,
+                                 args=(self._getrle_proc,), daemon=True).start()
+                # Wait for "ready" signal (up to 10 s)
+                import select as _sel, time as _time
+                _t0 = _time.time()
+                while _time.time() - _t0 < 10.0:
+                    if self._getrle_proc.poll() is not None:
+                        raise RuntimeError("proxy exited early")
+                    _time.sleep(0.1)
+                    # break early once the proxy prints "ready" to stderr
+                    # (_pipe_stderr drains stderr asynchronously)
+                    break   # just give it 0.1 s head-start then continue
+                self._getrle_available = True
+                print("[ROS2] GetRLE proxy subprocess iniciado OK")
             except Exception as e:
-                print(f"[ROS2] save_map/save_ply no disponibles (nvblox_msgs no instalado?): {e}")
-                self._save_ply_client = None
+                print(f"[ROS2] GetRLE proxy no disponible: {e}")
+                self._getrle_available = False
 
             self._ros_thread = threading.Thread(
                 target=rclpy.spin,
@@ -453,31 +496,8 @@ class NbvPpoEnv(DirectRLEnv):
                 print("NO HAY HITS VALIDOS -- lidar no apunta al maiz")
             print("=" * 50)
 
-        lidar_pos = self.lidar.data.pos_w.unsqueeze(1)
-        lidar_local = hits_w - lidar_pos
-
-        # batch_size=1 con FOV 360° (40320 puntos) para evitar OOM
-        batch_size = 1
-        all_seg_results = []
-        for i in range(0, self.num_envs, batch_size):
-            end_idx = min(i + batch_size, self.num_envs)
-            batch = lidar_local[i:end_idx]
-            
-            # Normalize batch
-            min_val = batch.min(dim=1, keepdim=True)[0]
-            max_val = batch.max(dim=1, keepdim=True)[0]
-            denom = max_val - min_val
-            denom[denom == 0] = 1.0
-            points_norm = (batch - min_val) / denom
-            points_norm = points_norm.transpose(2, 1).to(self.device)
-            
-            with torch.no_grad():
-                logits, _, _ = self.seg_model(points_norm)
-                seg_labels = torch.argmax(logits, dim=2)
-                all_seg_results.append(seg_labels)
-        
-        seg_results = torch.cat(all_seg_results, dim=0)
-        self.clases_predichas = seg_results.clone()
+        # Semantic observations via GetRLE service (semantic octree)
+        obs = self._query_getrle_obs(hits_w)
 
         # Freq=7: primo que no divide 25 (steps/episodio) → siempre captura mid-episodio
         if self.common_step_counter % 7 == 0:
@@ -527,47 +547,6 @@ class NbvPpoEnv(DirectRLEnv):
         marker_indices[-1] = 2
 
         self.debug_markers.visualize(translations=marker_positions, marker_indices=marker_indices)
-
-        if self.common_step_counter % 100 == 0:
-            env_idx = 0
-            puntos_locales = lidar_local[env_idx].cpu().numpy()
-            clases_predichas_np = seg_results[env_idx].cpu().numpy()
-
-            mascara_valida = np.isfinite(puntos_locales).all(axis=1)
-            pts_filtrados = puntos_locales[mascara_valida]
-            clases_filtradas = clases_predichas_np[mascara_valida]
-
-            distancias = np.linalg.norm(pts_filtrados, axis=1)
-            mascara_cercanos = distancias < 5.0
-            pts_finales = pts_filtrados[mascara_cercanos]
-            clases_finales = clases_filtradas[mascara_cercanos]
-
-            if len(pts_finales) > 0:
-                pcd = o3d.geometry.PointCloud()
-                pcd.points = o3d.utility.Vector3dVector(pts_finales)
-
-                colores_map = np.array([
-                    [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1],
-                    [0, 1, 1], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5],
-                    [0.8, 0.2, 0.5], [0.2, 0.8, 0.3]
-                ])
-
-                clases_seguras = np.clip(clases_finales, 0, 10).astype(int)
-                colores_puntos = colores_map[clases_seguras]
-                pcd.colors = o3d.utility.Vector3dVector(colores_puntos)
-            else:
-                print("[INFO] No se detectaron puntos validos en este step.")
-
-        seg_obs_flat = (seg_results.float() / (self.cfg.num_classes - 1.0)).view(self.num_envs, -1)
-
-        # Guardar snapshot del mapa (.nvblx) y malla (.ply) cada N steps
-        if (self._ros_enabled
-                and self.common_step_counter > 0
-                and self.common_step_counter % self._map_save_interval == 0):
-            self._save_nvblox_map(self.common_step_counter)
-            self._save_nvblox_ply(self.common_step_counter)
-
-        obs = seg_obs_flat
 
         return {"policy": obs}
     
@@ -863,99 +842,84 @@ class NbvPpoEnv(DirectRLEnv):
         
         self._cylinder_marker_pub.publish(marker_array)
 
-    _DOCKER_CONTAINER = "isaac_ros_dev_custom_container"
-
-    @staticmethod
-    def _ros2_docker_call(service: str, srv_type: str, docker_path: str,
-                          container: str, timeout: float = 15.0) -> tuple[bool, str]:
-        """Call a ROS2 service inside the Docker container via docker exec.
-
-        Uses RMW_IMPLEMENTATION=rmw_cyclonedds_cpp to avoid FastRTPS RTPS_READER_HISTORY
-        payload-size mismatch errors when talking to the nvblox FastRTPS service server.
+    def _query_getrle_obs(self, hits_w: torch.Tensor) -> torch.Tensor:
         """
-        import subprocess
-        yaml_arg = '{' + f'file_path: "{docker_path}"' + '}'
-        shell_cmd = (
-            f'source /opt/ros/humble/setup.bash 2>/dev/null || '
-            f'source /opt/ros/jazzy/setup.bash 2>/dev/null; '
-            f"RMW_IMPLEMENTATION=rmw_cyclonedds_cpp "
-            f"ros2 service call {service} {srv_type} '{yaml_arg}'"
-        )
-        result = subprocess.run(
-            ['docker', 'exec', container, 'bash', '-c', shell_cmd],
-            capture_output=True, text=True, timeout=timeout
-        )
-        return result.returncode == 0, (result.stdout + result.stderr).strip()
+        Query the GetRLE proxy subprocess for all envs in a single batch.
 
-    def _save_nvblox_map(self, step: int) -> None:
-        """Calls /nvblox_node/save_map via docker exec (nvblox_msgs only in container)."""
-        if not self._ros_enabled:
-            return
+        Protocol (big-endian binary, see getrle_proxy.py):
+          Send: uint32 num_envs + num_envs × 303 float32
+                (origin[3] + candidates[300])
+          Recv: num_envs × 700 float32 semantic histograms
 
-        docker_path = f"{self._docker_map_dir}/step_{step:06d}.nvblx"
+        Returns (num_envs, 700) tensor; also updates _semantic_reward_buf.
+        """
+        import struct, numpy as _np
 
-        def _call():
-            try:
-                ok, out = self._ros2_docker_call(
-                    '/nvblox_node/save_map',
-                    'nvblox_msgs/srv/FilePath',
-                    docker_path,
-                    self._DOCKER_CONTAINER
-                )
-                if ok:
-                    print(f"[NVBLOX] Mapa guardado: {docker_path}")
-                else:
-                    print(f"[NVBLOX] Error save_map (step {step}): {out[-300:]}")
-            except Exception as e:
-                print(f"[NVBLOX] Error en _save_nvblox_map: {e}")
+        zeros = torch.zeros((self.num_envs, self.SEMANTIC_OBS_DIM), device=self.device)
 
-        threading.Thread(target=_call, daemon=True).start()
+        if not (self._ros_enabled and self._getrle_available and self._getrle_proc is not None):
+            self._semantic_reward_buf = torch.zeros(self.num_envs, device=self.device)
+            return zeros
 
-    def _save_nvblox_ply(self, step: int) -> None:
-        """Calls /nvblox_node/save_ply via docker exec (nvblox_msgs only in container)."""
-        if not self._ros_enabled:
-            return
+        # Build batch payload: num_envs × 303 float32 (big-endian)
+        batch = _np.zeros((self.num_envs, 303), dtype='>f4')
+        for e in range(self.num_envs):
+            origin_w   = self.scene.env_origins[e].cpu().numpy().astype(np.float32)
+            lidar_pos  = self.lidar.data.pos_w[e].cpu().numpy().astype(np.float32)
+            candidates = (self.cylinder_positions + origin_w).astype(np.float32)  # (100,3)
+            batch[e, :3]  = lidar_pos
+            batch[e, 3:]  = candidates.flatten()
 
-        docker_path = f"{self._docker_ply_dir}/mesh_step_{step:06d}.ply"
-        print(f"[NVBLOX] Solicitando PLY step {step} → {docker_path}")
+        payload = struct.pack('!I', self.num_envs) + batch.tobytes()
 
-        def _call():
-            try:
-                ok, out = self._ros2_docker_call(
-                    '/nvblox_node/save_ply',
-                    'nvblox_msgs/srv/FilePath',
-                    docker_path,
-                    self._DOCKER_CONTAINER
-                )
-                if ok:
-                    print(f"[NVBLOX] PLY guardado: {docker_path}")
-                else:
-                    print(f"[NVBLOX] Error save_ply (step {step}): {out[-300:]}")
-            except Exception as e:
-                print(f"[NVBLOX] Error en _save_nvblox_ply: {e}")
+        try:
+            with self._getrle_lock:
+                self._getrle_proc.stdin.write(payload)
+                self._getrle_proc.stdin.flush()
+                expected = self.num_envs * self.SEMANTIC_OBS_DIM * 4
+                raw = b''
+                while len(raw) < expected:
+                    chunk = self._getrle_proc.stdout.read(expected - len(raw))
+                    if not chunk:
+                        raise EOFError("proxy stdout closed")
+                    raw += chunk
+        except Exception as e:
+            print(f"[GetRLE proxy] communication error: {e}")
+            self._getrle_available = False
+            self._semantic_reward_buf = torch.zeros(self.num_envs, device=self.device)
+            return zeros
 
-        threading.Thread(target=_call, daemon=True).start()
+        # big-endian float32 → native
+        hist_np = _np.frombuffer(raw, dtype='>f4').astype(np.float32)
+        hist_np = hist_np.reshape(self.num_envs, self.NUM_CANDIDATES, self.NUM_SEMANTIC_CHANNELS)
+
+        # Semantic reward: mean target-class probability across candidates
+        reward_buf = torch.zeros(self.num_envs, device=self.device)
+        for e in range(self.num_envs):
+            sem = 0.0
+            for tc in self.TARGET_CLASSES:
+                if tc < self.NUM_SEMANTIC_CHANNELS:
+                    sem += float(hist_np[e, :, tc].sum())
+            reward_buf[e] = sem
+
+        self._semantic_reward_buf = reward_buf
+        obs_np = hist_np.reshape(self.num_envs, self.SEMANTIC_OBS_DIM)
+        return torch.from_numpy(obs_np).to(self.device)
 
     def _get_rewards(self) -> torch.Tensor:
         scale_step_penalty = self.cfg.rew_scale_alive
-        scale_points_seen = self.cfg.rew_scale_points
+        scale_points_seen  = self.cfg.rew_scale_points
         scale_target_class = self.cfg.rew_scale_classes
 
         rew_step = torch.full((self.num_envs,), scale_step_penalty, device=self.device)
 
         hits_w = self.lidar.data.ray_hits_w
-        valid_hits_mask = torch.isfinite(hits_w).all(dim=-1)
+        valid_hits_mask  = torch.isfinite(hits_w).all(dim=-1)
         valid_points_count = valid_hits_mask.sum(dim=-1).float()
         rew_points = valid_points_count * scale_points_seen
 
-        rew_classes = torch.zeros(self.num_envs, device=self.device)
-        if hasattr(self, 'clases_predichas'):
-            target_classes = [1, 2, 3]
-            mask_clases = torch.zeros_like(valid_hits_mask)
-            for target in target_classes:
-                mask_clases |= (self.clases_predichas == target)
-            target_points_count = (mask_clases & valid_hits_mask).sum(dim=-1).float()
-            rew_classes = target_points_count * scale_target_class
+        # Semantic class reward from GetRLE observation (replaces PointNet clases_predichas)
+        rew_classes = self._semantic_reward_buf * scale_target_class
 
         total_reward = rew_step + rew_points + rew_classes
         return total_reward

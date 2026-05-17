@@ -71,14 +71,13 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
 
     # spaces
     action_space = 100
-    # 70 channels × 575 cols = 40250 rayos
-    # (360°/0.625°=576, pero Isaac Lab excluye el extremo superior → 575)
-    observation_space = 40250
+    # 100 candidates × 7 semantic channels (6 PTv3 classes + others)
+    observation_space = 700
     state_space = 0
 
-    # pointnet
-    num_classes = 11
-    num_points_lidar = 575  # columnas horizontales reales del LiDAR
+    # semantic octree obs dims (must match NbvPpoEnv constants)
+    num_classes = 6          # PTv3: Soil, Stem, Leaf, Tassel, Corn, Pot
+    num_points_lidar = 575   # columnas horizontales reales del LiDAR (para referencia)
 
     # simulation
     sim: SimulationCfg = SimulationCfg(dt=1 / 240, render_interval=decimation)
