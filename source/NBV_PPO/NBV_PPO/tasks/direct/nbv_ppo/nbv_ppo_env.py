@@ -148,10 +148,12 @@ class NbvPpoEnv(DirectRLEnv):
                     "ROS_VERSION": "2",
                     # ROS2 ament / DDS environment
                     "AMENT_PREFIX_PATH": _os.environ.get("AMENT_PREFIX_PATH", ""),
+                    # CycloneDDS — FastDDS has a wire-format bug serializing
+                    # geometry_msgs/Point[] from rclpy to rclcpp on Jazzy:
+                    # origin field shifts 8 bytes earlier on deserialization.
+                    # CycloneDDS handles it correctly.
                     "RMW_IMPLEMENTATION": _os.environ.get(
-                        "RMW_IMPLEMENTATION", "rmw_fastrtps_cpp"),
-                    # Force UDP-only FastDDS (disable SHM which fails silently on same host)
-                    "FASTRTPS_DEFAULT_PROFILES_FILE": "/home/fondecyt/fastdds_udp_only.xml",
+                        "RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp"),
                     # Workspace lib dir must come FIRST so dlopen finds
                     # our typesupport .so before any system-level fallback.
                     "LD_LIBRARY_PATH": (
@@ -872,6 +874,21 @@ class NbvPpoEnv(DirectRLEnv):
 
         payload = struct.pack('!I', self.num_envs) + batch.tobytes()
 
+        # Diagnostic: on the first call confirm the batch shape & first env
+        if not getattr(self, "_proxy_send_logged", False):
+            print(
+                f"[GetRLE→proxy] num_envs={self.num_envs} "
+                f"batch.shape={batch.shape} (expect {self.num_envs} × 303) "
+                f"payload_bytes={len(payload)} (expect {4 + self.num_envs*303*4}) "
+                f"env0 origin={batch[0, :3].tolist()} "
+                f"env0 first_cand={batch[0, 3:6].tolist()} "
+                f"cylinder_positions.shape={self.cylinder_positions.shape}"
+            )
+            self._proxy_send_logged = True
+
+        import time as _time
+        _t0 = _time.perf_counter()
+
         try:
             with self._getrle_lock:
                 self._getrle_proc.stdin.write(payload)
@@ -889,6 +906,8 @@ class NbvPpoEnv(DirectRLEnv):
             self._semantic_reward_buf = torch.zeros(self.num_envs, device=self.device)
             return zeros
 
+        _latency_ms = (_time.perf_counter() - _t0) * 1000.0
+
         # big-endian float32 → native
         hist_np = _np.frombuffer(raw, dtype='>f4').astype(np.float32)
         hist_np = hist_np.reshape(self.num_envs, self.NUM_CANDIDATES, self.NUM_SEMANTIC_CHANNELS)
@@ -904,7 +923,27 @@ class NbvPpoEnv(DirectRLEnv):
 
         self._semantic_reward_buf = reward_buf
         obs_np = hist_np.reshape(self.num_envs, self.SEMANTIC_OBS_DIM)
-        return torch.from_numpy(obs_np).to(self.device)
+        obs_tensor = torch.from_numpy(obs_np).to(self.device)
+
+        # Smoke test logging: every 50 calls, report 3 of 4 metrics
+        # (frecuencia del octree se ve en los logs del semantic_octomap_node).
+        self._smoke_step_count = getattr(self, "_smoke_step_count", 0) + 1
+        if self._smoke_step_count % 50 == 0:
+            obs_sum = float(obs_tensor.abs().sum().item())
+            per_channel_var = (
+                obs_tensor.view(self.num_envs, self.NUM_CANDIDATES,
+                                self.NUM_SEMANTIC_CHANNELS)
+                .var(dim=1).mean(dim=0)
+            )  # shape (7,)
+            nonzero_channels = int((per_channel_var > 1e-6).sum().item())
+            print(
+                f"[smoke@step{self._smoke_step_count}] "
+                f"obs_sum={obs_sum:.2f} latency={_latency_ms:.1f}ms "
+                f"nonzero_channels={nonzero_channels}/{self.NUM_SEMANTIC_CHANNELS} "
+                f"per_channel_var={per_channel_var.detach().cpu().numpy().round(4).tolist()}"
+            )
+
+        return obs_tensor
 
     def _get_rewards(self) -> torch.Tensor:
         scale_step_penalty = self.cfg.rew_scale_alive

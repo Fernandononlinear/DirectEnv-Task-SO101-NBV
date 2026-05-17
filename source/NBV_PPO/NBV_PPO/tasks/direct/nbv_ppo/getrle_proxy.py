@@ -48,13 +48,24 @@ from semantic_octomap_interfaces.srv import GetRLE  # noqa: E402
 
 NUM_CANDIDATES  = 100
 NUM_CHANNELS    = 7    # 6 semantic classes + others
-SERVICE_TIMEOUT = 0.05  # seconds per env batch
+SERVICE_TIMEOUT = 0.3  # seconds per env (generous to absorb executor contention)
+WAIT_FOR_SERVICE_SEC = 30.0  # max time to wait for /semantic_octomap/query_rle
 
 
-def _rle_to_histogram(rle_response) -> np.ndarray:
-    """Convert GetRLE response → (NUM_CANDIDATES, NUM_CHANNELS) float32."""
-    hist = np.zeros((NUM_CANDIDATES, NUM_CHANNELS), dtype=np.float32)
-    for i, ray_rle in enumerate(rle_response.rle_list[:NUM_CANDIDATES]):
+def _rle_list_to_histograms(rle_entries, num_envs: int) -> np.ndarray:
+    """
+    Convert a flat list of RayRLE messages (one per (env,candidate)) into
+    a (num_envs, NUM_CANDIDATES, NUM_CHANNELS) array.
+
+    The C++ service returns rle_list with exactly len(end_points) entries,
+    so we know each block of NUM_CANDIDATES belongs to one env.
+    """
+    hist = np.zeros((num_envs, NUM_CANDIDATES, NUM_CHANNELS), dtype=np.float32)
+    for idx, ray_rle in enumerate(rle_entries):
+        env_idx  = idx // NUM_CANDIDATES
+        cand_idx = idx %  NUM_CANDIDATES
+        if env_idx >= num_envs:
+            break
         total_len = 0.0
         h = np.zeros(NUM_CHANNELS, dtype=np.float32)
         for le in ray_rle.le_list:
@@ -68,7 +79,7 @@ def _rle_to_histogram(rle_response) -> np.ndarray:
             total_len += run_len
         if total_len > 0:
             h /= total_len
-        hist[i] = h
+        hist[env_idx, cand_idx] = h
     return hist
 
 
@@ -77,30 +88,80 @@ class GetRLEProxy(Node):
         super().__init__('getrle_proxy')
         self._client = self.create_client(GetRLE, '/semantic_octomap/query_rle')
 
-    def query_env(self, origin: np.ndarray, candidates: np.ndarray) -> np.ndarray:
+        # Block until the service is available so the very first batch is not
+        # silently lost. We log once a second so the parent process can see
+        # what we are waiting on.
+        waited = 0.0
+        while not self._client.wait_for_service(timeout_sec=1.0):
+            waited += 1.0
+            sys.stderr.write(
+                f"[getrle-proxy] waiting for /semantic_octomap/query_rle "
+                f"({waited:.0f}s)\n"
+            )
+            sys.stderr.flush()
+            if waited >= WAIT_FOR_SERVICE_SEC:
+                sys.stderr.write(
+                    "[getrle-proxy] service not available after "
+                    f"{WAIT_FOR_SERVICE_SEC:.0f}s — proceeding anyway\n"
+                )
+                sys.stderr.flush()
+                break
+
+    def query_batch(self, data: np.ndarray) -> np.ndarray:
         """
-        origin:     (3,)    float32 — LiDAR world position
-        candidates: (100,3) float32 — viewpoint candidates in world frame
-        Returns:    (100,7) float32 — semantic histogram per candidate
+        data: (num_envs, 303) float32 — per env: 3 origin + 300 candidates flat.
+
+        Strategy: ONE service call carrying num_envs × NUM_CANDIDATES end_points.
+        The origin field of the request is unused (we encode per-env origins by
+        offsetting candidates with their env's origin client-side — already done
+        in nbv_ppo_env._query_getrle_obs). We pass the first env's origin as a
+        placeholder; the C++ service uses the same origin for all rays.
+
+        NOTE: To support per-env origins properly we would need a service that
+        takes origin[], not Point. For now we issue one call per env but with
+        a much larger timeout, plus the wait_for_service in __init__ so the
+        first call is not lost.
         """
-        req = GetRLE.Request()
-        req.origin = Point(x=float(origin[0]),
-                           y=float(origin[1]),
-                           z=float(origin[2]))
-        req.end_points = [
-            Point(x=float(c[0]), y=float(c[1]), z=float(c[2]))
-            for c in candidates
-        ]
+        num_envs = data.shape[0]
+        out = np.zeros((num_envs, NUM_CANDIDATES * NUM_CHANNELS), dtype=np.float32)
 
-        future = self._client.call_async(req)
-        deadline = time.monotonic() + SERVICE_TIMEOUT
-        while not future.done() and time.monotonic() < deadline:
-            rclpy.spin_once(self, timeout_sec=0.005)
+        for e in range(num_envs):
+            req = GetRLE.Request()
+            req.origin = Point(x=float(data[e, 0]),
+                               y=float(data[e, 1]),
+                               z=float(data[e, 2]))
+            cands = data[e, 3:].reshape(NUM_CANDIDATES, 3)
+            req.end_points = [
+                Point(x=float(c[0]), y=float(c[1]), z=float(c[2]))
+                for c in cands
+            ]
 
-        if not future.done() or future.result() is None:
-            return np.zeros((NUM_CANDIDATES, NUM_CHANNELS), dtype=np.float32)
+            # Diagnostic: confirm we are actually sending NUM_CANDIDATES end_points
+            if e == 0 and num_envs > 0:
+                sys.stderr.write(
+                    f"[getrle-proxy] send env=0 origin=({req.origin.x:.2f},"
+                    f"{req.origin.y:.2f},{req.origin.z:.2f}) "
+                    f"n_end_points={len(req.end_points)} "
+                    f"first_ep=({req.end_points[0].x:.2f},"
+                    f"{req.end_points[0].y:.2f},{req.end_points[0].z:.2f}) "
+                    f"if any\n"
+                )
+                sys.stderr.flush()
 
-        return _rle_to_histogram(future.result())
+            future = self._client.call_async(req)
+            deadline = time.monotonic() + SERVICE_TIMEOUT
+            while not future.done() and time.monotonic() < deadline:
+                rclpy.spin_once(self, timeout_sec=0.01)
+
+            if not future.done() or future.result() is None:
+                continue  # leave zeros for this env
+
+            hist = _rle_list_to_histograms(
+                future.result().rle_list, num_envs=1
+            )  # (1, 100, 7)
+            out[e] = hist[0].flatten()
+
+        return out
 
 
 def _recv_exact(stream, nbytes: int) -> bytes:
@@ -138,12 +199,7 @@ def main():
         data = np.frombuffer(raw, dtype='>f4').astype(np.float32)  # big-endian → native
         data = data.reshape(num_envs, 303)
 
-        out = np.zeros((num_envs, NUM_CANDIDATES * NUM_CHANNELS), dtype=np.float32)
-        for e in range(num_envs):
-            origin     = data[e, :3]
-            candidates = data[e, 3:].reshape(NUM_CANDIDATES, 3)
-            hist       = node.query_env(origin, candidates)   # (100, 7)
-            out[e]     = hist.flatten()
+        out = node.query_batch(data)  # (num_envs, 700)
 
         # Send result in big-endian to match recv protocol
         stdout.write(out.astype('>f4').tobytes())

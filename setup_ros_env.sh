@@ -26,7 +26,7 @@ export LD_LIBRARY_PATH=$(echo $LD_LIBRARY_PATH | tr ':' '\n' | grep -v "/opt/ros
 
 export ROS_DISTRO=jazzy
 
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 
 
 
@@ -60,10 +60,13 @@ export LD_LIBRARY_PATH=/home/fondecyt/isaacsim/exts/isaacsim.ros2.bridge/jazzy/l
 # 3. Configuración básica de ROS
 export ROS_DISTRO=jazzy
 export ROS_DOMAIN_ID=0
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 
 echo "🚀 Entorno optimizado: Usando rclpy interno de Isaac Sim (Python 3.11)"
 
-# 4. Force FastDDS to use UDP-only (disable SHM transport which fails silently on same host)
-export FASTRTPS_DEFAULT_PROFILES_FILE=/home/fondecyt/fastdds_udp_only.xml
-echo "   FASTRTPS_DEFAULT_PROFILES_FILE=$FASTRTPS_DEFAULT_PROFILES_FILE"
+# NOTE: FASTRTPS_DEFAULT_PROFILES_FILE is no longer needed.
+# We switched to CycloneDDS because FastDDS on Jazzy has a wire-format bug
+# serializing geometry_msgs/Point[] between rclpy and rclcpp (origin field
+# shifts 8 bytes earlier on deserialization). CycloneDDS handles it correctly.
+unset FASTRTPS_DEFAULT_PROFILES_FILE
+echo "   RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION (CycloneDDS — fixes Point[] bug)"
