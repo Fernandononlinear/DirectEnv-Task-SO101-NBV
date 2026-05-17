@@ -111,16 +111,10 @@ class GetRLEProxy(Node):
         """
         data: (num_envs, 303) float32 — per env: 3 origin + 300 candidates flat.
 
-        Strategy: ONE service call carrying num_envs × NUM_CANDIDATES end_points.
-        The origin field of the request is unused (we encode per-env origins by
-        offsetting candidates with their env's origin client-side — already done
-        in nbv_ppo_env._query_getrle_obs). We pass the first env's origin as a
-        placeholder; the C++ service uses the same origin for all rays.
-
-        NOTE: To support per-env origins properly we would need a service that
-        takes origin[], not Point. For now we issue one call per env but with
-        a much larger timeout, plus the wait_for_service in __init__ so the
-        first call is not lost.
+        Sequential one-call-per-env. We tried firing all futures in parallel
+        but the C++ side runs a SingleThreadedExecutor + mutex around the
+        octree, so the server processes them serially anyway, and the async
+        overhead makes total wall-time worse (~250 ms vs ~100 ms sequential).
         """
         num_envs = data.shape[0]
         out = np.zeros((num_envs, NUM_CANDIDATES * NUM_CHANNELS), dtype=np.float32)
@@ -136,30 +130,24 @@ class GetRLEProxy(Node):
                 for c in cands
             ]
 
-            # Diagnostic: confirm we are actually sending NUM_CANDIDATES end_points
-            if e == 0 and num_envs > 0:
-                sys.stderr.write(
-                    f"[getrle-proxy] send env=0 origin=({req.origin.x:.2f},"
-                    f"{req.origin.y:.2f},{req.origin.z:.2f}) "
-                    f"n_end_points={len(req.end_points)} "
-                    f"first_ep=({req.end_points[0].x:.2f},"
-                    f"{req.end_points[0].y:.2f},{req.end_points[0].z:.2f}) "
-                    f"if any\n"
-                )
-                sys.stderr.flush()
-
             future = self._client.call_async(req)
             deadline = time.monotonic() + SERVICE_TIMEOUT
             while not future.done() and time.monotonic() < deadline:
                 rclpy.spin_once(self, timeout_sec=0.01)
 
-            if not future.done() or future.result() is None:
-                continue  # leave zeros for this env
-
-            hist = _rle_list_to_histograms(
-                future.result().rle_list, num_envs=1
-            )  # (1, 100, 7)
-            out[e] = hist[0].flatten()
+            if future.done() and future.result() is not None:
+                hist = _rle_list_to_histograms(
+                    future.result().rle_list, num_envs=1
+                )  # (1, 100, 7)
+                out[e] = hist[0].flatten()
+            else:
+                # Cancel + remove from pending so the client state stays clean
+                # across batches (otherwise leaks cause future calls to hang).
+                future.cancel()
+                try:
+                    self._client.remove_pending_request(future)
+                except Exception:
+                    pass
 
         return out
 
