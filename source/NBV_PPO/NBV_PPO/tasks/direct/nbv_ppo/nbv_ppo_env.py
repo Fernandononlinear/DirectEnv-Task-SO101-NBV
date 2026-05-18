@@ -580,6 +580,13 @@ class NbvPpoEnv(DirectRLEnv):
             return colors, None
 
         rgb_img = (rgb_raw[env_idx] if rgb_raw.ndim == 4 else rgb_raw).cpu().numpy()[:, :, :3].copy()
+
+        # ── depth map for occlusion filtering ─────────────────────────────────
+        depth_map = None
+        depth_key = "distance_to_image_plane"
+        if depth_key in self.camera.data.output and self.camera.data.output[depth_key] is not None:
+            d_raw = self.camera.data.output[depth_key]
+            depth_map = (d_raw[env_idx] if d_raw.ndim >= 4 else d_raw).cpu().numpy().squeeze()
         H, W = rgb_img.shape[:2]
 
         # ── camera pose from LiDAR (always current, T_cam_lidar = identity) ──
@@ -637,21 +644,33 @@ class NbvPpoEnv(DirectRLEnv):
 
             if in_front.any():
                 pc  = pts_cam[in_front]
-                # world convention: right=-Y, down=-Z, forward=X
-                u_f = fx * (-pc[:, 1]) / pc[:, 0] + cx
-                v_f = fy * (-pc[:, 2]) / pc[:, 0] + cy
+                # world convention: right=-Y, down=-Z, forward=+X
+                lidar_depth = pc[:, 0]                          # depth along optical axis
+                u_f = fx * (-pc[:, 1]) / lidar_depth + cx
+                v_f = fy * (-pc[:, 2]) / lidar_depth + cy
                 u_i = u_f.astype(int)
                 v_i = v_f.astype(int)
                 in_frame = (u_i >= 0) & (u_i < W) & (v_i >= 0) & (v_i < H)
 
+                # depth test: reject points occluded by closer geometry
+                # distance_to_image_plane = X_cam for world-convention camera
+                if depth_map is not None:
+                    cam_depth_at_px = depth_map[v_i[in_frame], u_i[in_frame]]  # (K,)
+                    depth_tol = 0.15  # 15 cm tolerance
+                    depth_ok  = np.abs(lidar_depth[in_frame] - cam_depth_at_px) < depth_tol
+                else:
+                    depth_ok  = np.ones(int(in_frame.sum()), dtype=bool)
+
                 finite_idx   = np.where(valid_finite)[0]
                 in_front_idx = np.where(in_front)[0]
-                global_idx   = finite_idx[in_front_idx[in_frame]]
-                colors[global_idx] = rgb_img[v_i[in_frame], u_i[in_frame]]
+                frame_idx    = np.where(in_frame)[0]
+                valid_frame  = frame_idx[depth_ok]
 
-                # cyan dots on debug image
-                u_ok, v_ok = u_i[in_frame], v_i[in_frame]
-                for ui, vi in zip(u_ok, v_ok):
+                global_idx = finite_idx[in_front_idx[valid_frame]]
+                colors[global_idx] = rgb_img[v_i[valid_frame], u_i[valid_frame]]
+
+                # cyan dots on debug image (only depth-validated points)
+                for ui, vi in zip(u_i[valid_frame], v_i[valid_frame]):
                     debug_img[max(0,vi-2):min(H,vi+3), max(0,ui-2):min(W,ui+3)] = [0, 255, 255]
 
         # ── magenta crosshair at plant center ─────────────────────────────────
