@@ -79,3 +79,4 @@ debug_segmentation/
 
 *.pdf
 *.gv
+data/pointclouds/
