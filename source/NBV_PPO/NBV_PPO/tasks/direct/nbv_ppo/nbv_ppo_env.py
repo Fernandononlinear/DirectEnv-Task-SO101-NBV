@@ -114,7 +114,8 @@ class NbvPpoEnv(DirectRLEnv):
             self._pose_pub = self._ros_node.create_publisher(PoseStamped, '/nbv/pose_lidar', qos_sensor)
             self._pc_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud', qos_sensor)
             self._pc_fixed_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud_fixed', qos_sensor)
-            self._cam_img_pub = self._ros_node.create_publisher(Image, '/nbv/camera/image_raw', qos_sensor)
+            self._cam_img_pub   = self._ros_node.create_publisher(Image, '/nbv/camera/image_raw', qos_sensor)
+            self._cam_debug_pub = self._ros_node.create_publisher(Image, '/nbv/camera/debug',     qos_sensor)
             print("[ROS2] Publisher para /clock creado")
             print("[ROS2] Publisher para /nbv/pose_lidar creado")
             print("[ROS2] Publisher para /nbv/plant_pointcloud creado")
@@ -542,67 +543,101 @@ class NbvPpoEnv(DirectRLEnv):
 
         return {"policy": obs}
     
-    def _project_lidar_to_rgb(self, hits_w: torch.Tensor, env_idx: int = 0) -> np.ndarray:
+    def _project_lidar_to_rgb(self, hits_w: torch.Tensor, env_idx: int = 0):
         """
         Project world LiDAR hits onto the RGB camera image.
 
-        Returns (N, 3) uint8 array with per-point RGB values.
-        Points outside the camera FOV or with no LiDAR return get (0, 0, 0).
-
-        Convention: camera.data.quat_w_ros is in ROS frame (forward=+Z, right=+X, down=+Y).
-        The rotation matrix R built from it maps camera→world, so R.T (i.e., @ R for row-vectors)
-        maps world→camera.  Standard pinhole: u = fx*Xc/Zc + cx, v = fy*Yc/Zc + cy.
+        Returns:
+            colors   (N, 3) uint8 — per-point RGB, zeros for uncolored points
+            debug_img (H, W, 3) uint8 — camera image with LiDAR dots overlaid,
+                       or None if camera not ready
         """
         N = hits_w.shape[1]
         colors = np.zeros((N, 3), dtype=np.uint8)
 
         if self.camera.data.output is None or "rgb" not in self.camera.data.output:
-            return colors
+            return colors, None
         rgb_raw = self.camera.data.output["rgb"]
         if rgb_raw is None:
-            return colors
+            return colors, None
 
-        # Support (num_envs, H, W, C) or (H, W, C)
-        if rgb_raw.ndim == 4:
-            rgb_img = rgb_raw[env_idx].cpu().numpy()[:, :, :3]
-        else:
-            rgb_img = rgb_raw.cpu().numpy()[:, :, :3]
-        H, W = rgb_img.shape[:2]
+        rgb_img = (rgb_raw[env_idx] if rgb_raw.ndim == 4 else rgb_raw).cpu().numpy()[:, :, :3].copy()
+        H, W    = rgb_img.shape[:2]
 
         cam_pos  = self.camera.data.pos_w[env_idx].cpu().numpy()
         K        = self.camera.data.intrinsic_matrices[env_idx].cpu().numpy()  # (3,3)
-        # quat_w_ros: camera pose in world frame expressed in ROS convention (forward=+Z).
         quat_ros = self.camera.data.quat_w_ros[env_idx].cpu().numpy()           # (w,x,y,z)
 
         qw, qx, qy, qz = quat_ros
-        # Rotation matrix R: camera→world (R @ v_cam = v_world)
+        # R: camera_ros → world.  Row-vector form: pts_cam = (pts_world - t) @ R
+        # equals column form: pts_cam_col = R^T @ (pts_world_col - t_col)
         R = np.array([
             [1-2*(qy*qy+qz*qz),   2*(qx*qy-qw*qz),   2*(qx*qz+qw*qy)],
             [  2*(qx*qy+qw*qz), 1-2*(qx*qx+qz*qz),   2*(qy*qz-qw*qx)],
             [  2*(qx*qz-qw*qy),   2*(qy*qz+qw*qx), 1-2*(qx*qx+qy*qy)],
         ])
 
-        pts = hits_w[env_idx].cpu().numpy()  # (N, 3)
+        # ── diagnostic log (step 1 only) ──────────────────────────────────────
+        if self.common_step_counter == 1:
+            plant_w = self._plant_pos_w[env_idx].cpu().numpy()
+            plant_cam = (plant_w - cam_pos) @ R
+            if plant_cam[2] > 0:
+                u_p = K[0,0]*plant_cam[0]/plant_cam[2] + K[0,2]
+                v_p = K[1,1]*plant_cam[1]/plant_cam[2] + K[1,2]
+            else:
+                u_p, v_p = -1, -1
+            print("=" * 60)
+            print("[PROJ DBG] Intrinsic matrix K:")
+            print(f"  fx={K[0,0]:.1f}  fy={K[1,1]:.1f}  cx={K[0,2]:.1f}  cy={K[1,2]:.1f}")
+            print(f"[PROJ DBG] cam_pos={cam_pos.round(3)}  quat_ros={quat_ros.round(3)}")
+            print(f"[PROJ DBG] plant_world={plant_w.round(3)}")
+            print(f"[PROJ DBG] plant_cam_ros={plant_cam.round(3)}")
+            print(f"[PROJ DBG] plant projected → u={u_p:.1f}  v={v_p:.1f}  "
+                  f"(image center: u={W/2:.0f} v={H/2:.0f})")
+            fwd_world = R @ np.array([0., 0., 1.])   # camera +Z in world
+            print(f"[PROJ DBG] camera fwd in world (+Z_ros)={fwd_world.round(3)}")
+            print("=" * 60)
+
+        pts          = hits_w[env_idx].cpu().numpy()
         valid_finite = np.isfinite(pts).all(axis=1)
 
+        debug_img = rgb_img.copy()
+
         if valid_finite.any():
-            # World → camera frame (ROS: +Z forward, +X right, +Y down)
-            # For row-vectors: pts_cam = (pts - t) @ R  (equivalent to R.T @ col)
-            pts_cam = (pts[valid_finite] - cam_pos) @ R  # (M, 3)
+            pts_cam = (pts[valid_finite] - cam_pos) @ R   # world → camera_ros
 
             in_front = pts_cam[:, 2] > 0.01
             if in_front.any():
                 pc = pts_cam[in_front]
-                u = (K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2]).astype(int)
-                v = (K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]).astype(int)
-                in_frame = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+                u_f = K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2]
+                v_f = K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]
+                u_i = u_f.astype(int)
+                v_i = v_f.astype(int)
+                in_frame = (u_i >= 0) & (u_i < W) & (v_i >= 0) & (v_i < H)
 
                 finite_idx   = np.where(valid_finite)[0]
                 in_front_idx = np.where(in_front)[0]
                 global_idx   = finite_idx[in_front_idx[in_frame]]
-                colors[global_idx] = rgb_img[v[in_frame], u[in_frame]]
+                colors[global_idx] = rgb_img[v_i[in_frame], u_i[in_frame]]
 
-        return colors
+                # ── debug overlay: cyan dots where LiDAR points land ──────────
+                for ui, vi in zip(u_i[in_frame], v_i[in_frame]):
+                    r0, r1 = max(0, vi-2), min(H, vi+3)
+                    c0, c1 = max(0, ui-2), min(W, ui+3)
+                    debug_img[r0:r1, c0:c1] = [0, 255, 255]   # cyan
+
+        # ── draw plant-center crosshair (magenta) ─────────────────────────────
+        plant_w   = self._plant_pos_w[env_idx].cpu().numpy()
+        plant_cam = (plant_w - cam_pos) @ R
+        if plant_cam[2] > 0.01:
+            u_p = int(K[0,0]*plant_cam[0]/plant_cam[2] + K[0,2])
+            v_p = int(K[1,1]*plant_cam[1]/plant_cam[2] + K[1,2])
+            if 0 <= u_p < W and 0 <= v_p < H:
+                sz = 12
+                debug_img[max(0,v_p-sz):min(H,v_p+sz+1), max(0,u_p-1):min(W,u_p+2)] = [255, 0, 255]
+                debug_img[max(0,v_p-1):min(H,v_p+2), max(0,u_p-sz):min(W,u_p+sz+1)] = [255, 0, 255]
+
+        return colors, debug_img
 
     def _publish_pointcloud_world(self, hits_w, stamp=None):
         """
@@ -630,8 +665,10 @@ class NbvPpoEnv(DirectRLEnv):
         if valid_count < 10:
             return
 
-        # Get per-point RGB from camera projection
-        colors_u8 = self._project_lidar_to_rgb(hits_w, env_idx=0)  # (total, 3) uint8
+        # Get per-point RGB from camera projection + debug overlay image
+        colors_u8, debug_img = self._project_lidar_to_rgb(hits_w, env_idx=0)
+        if debug_img is not None and hasattr(self, '_cam_debug_pub'):
+            self._publish_image_msg(debug_img, 'lidar_frame', self._cam_debug_pub, stamp)
 
         # Pack RGB as PCL uint32 (0x00RRGGBB) stored as float32 bits
         rgb_u32 = (
@@ -809,29 +846,31 @@ class NbvPpoEnv(DirectRLEnv):
         msg.data = raw_bytes
         self._pc_fixed_pub.publish(msg)
 
-    def _publish_camera_image(self, stamp=None):
-        """Publica la imagen RGB de la cámara env_0 en /nbv/camera/image_raw."""
+    def _publish_image_msg(self, img_rgb: np.ndarray, frame_id: str, publisher, stamp=None):
+        """Publish a (H,W,3) uint8 numpy array as sensor_msgs/Image rgb8."""
         from sensor_msgs.msg import Image as ImageMsg
-        if self.camera.data.output is None or "rgb" not in self.camera.data.output:
-            return
-        rgb_raw = self.camera.data.output["rgb"]
-        if rgb_raw is None:
-            return
-
-        img_np = (rgb_raw[0] if rgb_raw.ndim == 4 else rgb_raw).cpu().numpy()
-        img_rgb = img_np[:, :, :3].astype(np.uint8)   # drop alpha, ensure uint8
-        H, W = img_rgb.shape[:2]
-
-        msg = ImageMsg()
+        H, W   = img_rgb.shape[:2]
+        msg    = ImageMsg()
         msg.header.stamp    = stamp or self._ros_node.get_clock().now().to_msg()
-        msg.header.frame_id = 'lidar_frame'   # camera co-located with lidar
+        msg.header.frame_id = frame_id
         msg.height    = H
         msg.width     = W
         msg.encoding  = 'rgb8'
         msg.is_bigendian = False
         msg.step      = 3 * W
-        msg.data      = img_rgb.tobytes()
-        self._cam_img_pub.publish(msg)
+        msg.data      = img_rgb.astype(np.uint8).tobytes()
+        publisher.publish(msg)
+
+    def _publish_camera_image(self, stamp=None):
+        """Publica la imagen RGB de la cámara env_0 en /nbv/camera/image_raw."""
+        if self.camera.data.output is None or "rgb" not in self.camera.data.output:
+            return
+        rgb_raw = self.camera.data.output["rgb"]
+        if rgb_raw is None:
+            return
+        img_np  = (rgb_raw[0] if rgb_raw.ndim == 4 else rgb_raw).cpu().numpy()
+        img_rgb = img_np[:, :, :3]
+        self._publish_image_msg(img_rgb, 'lidar_frame', self._cam_img_pub, stamp)
 
     def _publish_lidar_pose(self, stamp=None):
         from geometry_msgs.msg import PoseStamped
