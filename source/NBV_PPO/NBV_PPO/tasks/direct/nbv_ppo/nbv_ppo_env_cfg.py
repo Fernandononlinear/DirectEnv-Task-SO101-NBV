@@ -12,6 +12,7 @@ from isaaclab.sim import spawn_ground_plane
 from isaaclab.sensors.ray_caster import RayCaster, RayCasterCfg, MultiMeshRayCasterCfg
 from isaaclab.sensors.ray_caster.multi_mesh_ray_caster_cfg import MultiMeshRayCasterCfg as MMCfg
 from isaaclab.sensors.ray_caster.patterns.patterns_cfg import LidarPatternCfg
+from isaaclab.sensors import CameraCfg
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
 
@@ -40,9 +41,6 @@ MultiMeshRayCasterSensor = MultiMeshRayCasterCfg(
     mesh_prim_paths=[
         "/World/envs/env_.*/Maiz",
         "/World/ground",
-        "/World/envs/env_.*/TestCube",
-        "/World/envs/env_.*/TestSphere",
-        "/World/envs/env_.*/TestCylinder",
     ],
     update_period=0.02,
     max_distance=10.0,
@@ -57,6 +55,29 @@ MultiMeshRayCasterSensor = MultiMeshRayCasterCfg(
         rot=(1.0, 0.0, 0.0, 0.0)
     ),
     debug_vis=False,
+)
+
+
+# RGB camera co-located with the LiDAR.
+# convention="world" means forward=+X / up=+Z, matching _compute_look_at_quat.
+# T_cam_lidar = identity (camera at same position/orientation as sensor).
+CameraRGBSensor = CameraCfg(
+    prim_path="/World/envs/env_.*/Camera",
+    update_period=0.02,
+    height=480,
+    width=640,
+    data_types=["rgb"],
+    spawn=sim_utils.PinholeCameraCfg(
+        focal_length=24.0,
+        focus_distance=400.0,
+        horizontal_aperture=20.955,
+        clipping_range=(0.1, 20.0),
+    ),
+    offset=CameraCfg.OffsetCfg(
+        pos=(0.0, 0.0, 0.0),
+        rot=(1.0, 0.0, 0.0, 0.0),
+        convention="world",
+    ),
 )
 
 
@@ -85,8 +106,9 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     # maiz
     maiz_cfg: RigidObjectCfg = maiz
 
-    # sensor
+    # sensors
     sensor_cfg: MultiMeshRayCasterCfg = MultiMeshRayCasterSensor
+    camera_cfg: CameraCfg = CameraRGBSensor
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=6, env_spacing=4.0, replicate_physics=True)

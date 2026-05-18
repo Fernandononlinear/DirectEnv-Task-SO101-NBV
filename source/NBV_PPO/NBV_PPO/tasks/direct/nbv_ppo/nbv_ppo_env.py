@@ -12,6 +12,7 @@ from collections.abc import Sequence
 import isaaclab.sim as sim_utils
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sensors.ray_caster import MultiMeshRayCasterCfg
+from isaaclab.sensors import Camera
 from isaaclab.utils.math import quat_rotate_inverse, quat_from_euler_xyz
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 # PointNet removed — segmentation is now handled by PTv3 ROS2 node
@@ -368,32 +369,6 @@ class NbvPpoEnv(DirectRLEnv):
             orientation=initial_rot,
         )
 
-        # Formas geométricas simples para validar que nvblox genera mesh correctamente.
-        # SIN rigid_props → cuerpos estáticos (no kinematic), sus posiciones las fija
-        # el USD stage y no entran en el tracking kinematic de _mesh_positions_w del lidar.
-        _shape_col = sim_utils.CollisionPropertiesCfg(collision_enabled=True)
-
-        _cube_cfg = sim_utils.CuboidCfg(
-            size=(0.4, 0.4, 0.6),
-            collision_props=_shape_col,
-            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.8, 0.2, 0.2)),
-        )
-        _cube_cfg.func("/World/envs/env_0/TestCube", _cube_cfg, translation=(-0.8, 3.5, 0.3))
-
-        _sphere_cfg = sim_utils.SphereCfg(
-            radius=0.3,
-            collision_props=_shape_col,
-            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.2, 0.8, 0.2)),
-        )
-        _sphere_cfg.func("/World/envs/env_0/TestSphere", _sphere_cfg, translation=(0.8, 3.5, 0.3))
-
-        _cyl_cfg = sim_utils.CylinderCfg(
-            radius=0.15, height=0.7, axis="Z",
-            collision_props=_shape_col,
-            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.2, 0.2, 0.8)),
-        )
-        _cyl_cfg.func("/World/envs/env_0/TestCylinder", _cyl_cfg, translation=(0.0, 4.5, 0.35))
-
         prim_utils.create_prim("/World/envs/env_0/Lidar", "Xform")
 
         # SIN RigidBodyAPI: el sensor usará XFormPrimView (USD) como fallback.
@@ -404,6 +379,11 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.lidar = self.cfg.sensor_cfg.class_type(self.cfg.sensor_cfg)
         self.scene.sensors["ray_caster"] = self.lidar
+
+        # RGB camera — spawned by CameraCfg with env_.* pattern after cloning.
+        # T_cam_lidar = identity: same position/orientation as LiDAR (world convention).
+        self.camera = Camera(self.cfg.camera_cfg)
+        self.scene.sensors["camera"] = self.camera
 
         # Cache de XFormPrim por env. reset_xform_properties=False es obligatorio:
         # sin él el constructor limpia las propiedades de transformación del prim.
@@ -459,10 +439,18 @@ class NbvPpoEnv(DirectRLEnv):
 
             quat = self._compute_look_at_quat(direction)
 
-            # set_world_poses() funciona con kinematic rigid body → actualiza PhysX
-            self._lidar_xforms[env_idx].set_world_poses(
-                positions=torch.tensor(world_pos, dtype=torch.float32).unsqueeze(0),
-                orientations=torch.tensor(quat, dtype=torch.float32).unsqueeze(0),
+            pos_t = torch.tensor(world_pos, dtype=torch.float32).unsqueeze(0)
+            quat_t = torch.tensor(quat, dtype=torch.float32).unsqueeze(0)
+
+            self._lidar_xforms[env_idx].set_world_poses(positions=pos_t, orientations=quat_t)
+
+            # Camera tracks LiDAR exactly (T_cam_lidar = identity).
+            # convention="world" matches _compute_look_at_quat (+X forward).
+            self.camera.set_world_poses(
+                positions=pos_t.to(self.device),
+                orientations=quat_t.to(self.device),
+                env_ids=[env_idx],
+                convention="world",
             )
 
             # Registrar posición intencional para TF correcto
@@ -552,23 +540,82 @@ class NbvPpoEnv(DirectRLEnv):
 
         return {"policy": obs}
     
+    def _project_lidar_to_rgb(self, hits_w: torch.Tensor, env_idx: int = 0) -> np.ndarray:
+        """
+        Project world LiDAR hits onto the RGB camera image.
+
+        Returns (N, 3) uint8 array with per-point RGB values.
+        Points outside the camera FOV or with no LiDAR return get (0, 0, 0).
+
+        Convention: camera.data.quat_w_ros is in ROS frame (forward=+Z, right=+X, down=+Y).
+        The rotation matrix R built from it maps camera→world, so R.T (i.e., @ R for row-vectors)
+        maps world→camera.  Standard pinhole: u = fx*Xc/Zc + cx, v = fy*Yc/Zc + cy.
+        """
+        N = hits_w.shape[1]
+        colors = np.zeros((N, 3), dtype=np.uint8)
+
+        if self.camera.data.output is None or "rgb" not in self.camera.data.output:
+            return colors
+        rgb_raw = self.camera.data.output["rgb"]
+        if rgb_raw is None:
+            return colors
+
+        # Support (num_envs, H, W, C) or (H, W, C)
+        if rgb_raw.ndim == 4:
+            rgb_img = rgb_raw[env_idx].cpu().numpy()[:, :, :3]
+        else:
+            rgb_img = rgb_raw.cpu().numpy()[:, :, :3]
+        H, W = rgb_img.shape[:2]
+
+        cam_pos  = self.camera.data.pos_w[env_idx].cpu().numpy()
+        K        = self.camera.data.intrinsic_matrices[env_idx].cpu().numpy()  # (3,3)
+        # quat_w_ros: camera pose in world frame expressed in ROS convention (forward=+Z).
+        quat_ros = self.camera.data.quat_w_ros[env_idx].cpu().numpy()           # (w,x,y,z)
+
+        qw, qx, qy, qz = quat_ros
+        # Rotation matrix R: camera→world (R @ v_cam = v_world)
+        R = np.array([
+            [1-2*(qy*qy+qz*qz),   2*(qx*qy-qw*qz),   2*(qx*qz+qw*qy)],
+            [  2*(qx*qy+qw*qz), 1-2*(qx*qx+qz*qz),   2*(qy*qz-qw*qx)],
+            [  2*(qx*qz-qw*qy),   2*(qy*qz+qw*qx), 1-2*(qx*qx+qy*qy)],
+        ])
+
+        pts = hits_w[env_idx].cpu().numpy()  # (N, 3)
+        valid_finite = np.isfinite(pts).all(axis=1)
+
+        if valid_finite.any():
+            # World → camera frame (ROS: +Z forward, +X right, +Y down)
+            # For row-vectors: pts_cam = (pts - t) @ R  (equivalent to R.T @ col)
+            pts_cam = (pts[valid_finite] - cam_pos) @ R  # (M, 3)
+
+            in_front = pts_cam[:, 2] > 0.01
+            if in_front.any():
+                pc = pts_cam[in_front]
+                u = (K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2]).astype(int)
+                v = (K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]).astype(int)
+                in_frame = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+
+                finite_idx   = np.where(valid_finite)[0]
+                in_front_idx = np.where(in_front)[0]
+                global_idx   = finite_idx[in_front_idx[in_frame]]
+                colors[global_idx] = rgb_img[v[in_frame], u[in_frame]]
+
+        return colors
+
     def _publish_pointcloud_world(self, hits_w, stamp=None):
         """
-        Publica la nube directamente en world frame.
-        SIN transformación de coordenadas — hits_w ya está en world.
-        Esto elimina toda inconsistencia TF/datos.
+        Publica nube XYZRGB en world frame en /nbv/plant_pointcloud.
 
-        nvblox requiere que lidar_width sea par. El raycaster produce 575 columnas
-        (impar), así que se añade 1 columna NaN al final de cada fila → 576 columnas.
-        Los NaN son ignorados por nvblox (profundidad inválida).
+        RGB se obtiene proyectando cada punto LiDAR sobre la cámara RGB co-localizada.
+        El campo `rgb` usa el formato PCL packed (uint32 0x00RRGGBB cast a float32).
+        Los puntos NaN (sin retorno LiDAR) se incluyen con rgb=0 para mantener la
+        estructura organizada height×width que esperan los nodos de segmentación.
         """
         from sensor_msgs.msg import PointCloud2, PointField
         LIDAR_HEIGHT = self.LIDAR_HEIGHT   # 70
-        LIDAR_WIDTH  = self.LIDAR_WIDTH    # 575 (real raycaster columns)
-        PUB_WIDTH    = LIDAR_WIDTH + 1     # 576 (even, required by nvblox Lidar model)
-        total        = LIDAR_HEIGHT * LIDAR_WIDTH
+        LIDAR_WIDTH  = self.LIDAR_WIDTH    # 575
 
-        # hits_w[0] ya está en world coordinates
+        total = LIDAR_HEIGHT * LIDAR_WIDTH
         pts = hits_w[0].cpu().numpy().astype(np.float32)
 
         if pts.shape[0] < total:
@@ -581,54 +628,50 @@ class NbvPpoEnv(DirectRLEnv):
         if valid_count < 10:
             return
 
-        # Debug periódico (usa pts originales antes del padding)
+        # Get per-point RGB from camera projection
+        colors_u8 = self._project_lidar_to_rgb(hits_w, env_idx=0)  # (total, 3) uint8
+
+        # Pack RGB as PCL uint32 (0x00RRGGBB) stored as float32 bits
+        rgb_u32 = (
+            (colors_u8[:, 0].astype(np.uint32) << 16) |
+            (colors_u8[:, 1].astype(np.uint32) << 8)  |
+             colors_u8[:, 2].astype(np.uint32)
+        )
+        rgb_f32 = rgb_u32.view(np.float32)  # reinterpret bits, no conversion
+
         if self.common_step_counter % 100 == 0:
             valid_pts = pts[np.isfinite(pts).all(axis=1)]
+            colored   = (rgb_u32[np.isfinite(pts).all(axis=1)] > 0).sum()
             if len(valid_pts) > 0:
-                plant_pos = self._plant_pos_w[0].cpu().numpy()
-                lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()
-                centroid  = valid_pts.mean(axis=0)
-                print(f"\n[PC WORLD] step={self.common_step_counter}")
-                print(f"  plant_pos world: {plant_pos}")
-                print(f"  lidar_pos world: {lidar_pos}")
-                print(f"  cloud centroid:  {centroid}")
-                print(f"  dist centroid→plant: {np.linalg.norm(centroid - plant_pos):.3f}m")
+                print(
+                    f"[PC RGB] step={self.common_step_counter} "
+                    f"valid={len(valid_pts)} colored={colored}/{len(valid_pts)}"
+                )
 
-        # Alineación Isaac Lab ↔ nvblox:
-        #  - Azimuth: ambos usan col 0 = -π (atrás). Sin roll necesario una vez
-        #    arreglado _compute_look_at_quat (antes producía quat no normalizado
-        #    → sensor mal orientado → el roll compensaba accidentalmente).
-        #  - Elevación: IL row 0 = -45° (abajo), nvblox row 0 = +elev_max (arriba).
-        pts_2d = pts.reshape(LIDAR_HEIGHT, LIDAR_WIDTH, 3)
-        pts_2d = pts_2d[::-1, :, :]                      # flip vertical (rows)
-        nan_col  = np.full((LIDAR_HEIGHT, 1, 3), np.nan, dtype=np.float32)
-        pts_pub  = np.ascontiguousarray(
-            np.concatenate([pts_2d, nan_col], axis=1).reshape(-1, 3)
-        )  # shape [70*576, 3]
-
-        pub_total = LIDAR_HEIGHT * PUB_WIDTH
-        time_col = np.zeros((pub_total, 1), dtype=np.float32)
-        for row in range(LIDAR_HEIGHT):
-            time_col[row * PUB_WIDTH:(row + 1) * PUB_WIDTH] = (row / (LIDAR_HEIGHT - 1)) * 0.020
-
-        pts_with_time = np.ascontiguousarray(np.concatenate([pts_pub, time_col], axis=1))
+        dt = np.dtype([('x', np.float32), ('y', np.float32), ('z', np.float32),
+                       ('rgb', np.float32)])
+        arr = np.zeros(total, dtype=dt)
+        arr['x']   = pts[:, 0]
+        arr['y']   = pts[:, 1]
+        arr['z']   = pts[:, 2]
+        arr['rgb'] = rgb_f32
 
         msg = PointCloud2()
-        msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
+        msg.header.stamp   = stamp or self._ros_node.get_clock().now().to_msg()
         msg.header.frame_id = 'world'
-        msg.height = LIDAR_HEIGHT
-        msg.width  = PUB_WIDTH    # 576
-        msg.is_dense = False
+        msg.height  = LIDAR_HEIGHT
+        msg.width   = LIDAR_WIDTH
+        msg.is_dense     = False
         msg.is_bigendian = False
         msg.fields = [
-            PointField(name='x',    offset=0,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='y',    offset=4,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='z',    offset=8,  datatype=PointField.FLOAT32, count=1),
-            PointField(name='time', offset=12, datatype=PointField.FLOAT32, count=1),
+            PointField(name='x',   offset=0,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='y',   offset=4,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='z',   offset=8,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='rgb', offset=12, datatype=PointField.FLOAT32, count=1),
         ]
         msg.point_step = 16
-        msg.row_step   = 16 * PUB_WIDTH
-        msg.data = pts_with_time.tobytes()
+        msg.row_step   = 16 * LIDAR_WIDTH
+        msg.data       = arr.tobytes()
         self._pc_pub.publish(msg)
 
     def _publish_organized_pointcloud(self, hits_w, stamp=None):
@@ -1002,7 +1045,7 @@ class NbvPpoEnv(DirectRLEnv):
         # Solo actualizar el slice del Maiz en _mesh_positions_w (shape [envs, total_meshes, 3]).
         # El Maiz es el primer entry en mesh_prim_paths → índice 0.
         # Usar broadcast a toda la dim-1 sobreescribía las posiciones de los demás meshes
-        # (ground, TestCube, TestSphere, TestCylinder) con la posición de la planta.
+        # (ground) con la posición de la planta.
         maiz_prim_expr = "/World/envs/env_.*/Maiz"
         n_maiz = self.lidar._num_meshes_per_env.get(maiz_prim_expr, 1)
         mesh_offset = self.lidar.mesh_offsets.get(maiz_prim_expr, None)
