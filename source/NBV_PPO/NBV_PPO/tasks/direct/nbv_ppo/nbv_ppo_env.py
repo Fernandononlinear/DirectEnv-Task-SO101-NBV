@@ -547,10 +547,18 @@ class NbvPpoEnv(DirectRLEnv):
         """
         Project world LiDAR hits onto the RGB camera image.
 
+        Uses the LiDAR intended pose (always current) instead of camera.data.pos_w
+        (which lags by one camera update period and shows the env origin until
+        the first camera buffer refresh).
+
+        World camera convention (forward=+X, left=+Y, up=+Z):
+            depth  → X_cam > 0
+            right  → -Y_cam   ⟹  u = fx * (-Y/X) + cx
+            down   → -Z_cam   ⟹  v = fy * (-Z/X) + cy
+
         Returns:
-            colors   (N, 3) uint8 — per-point RGB, zeros for uncolored points
-            debug_img (H, W, 3) uint8 — camera image with LiDAR dots overlaid,
-                       or None if camera not ready
+            colors    (N, 3) uint8  — per-point RGB, zeros for uncolored points
+            debug_img (H, W, 3) uint8 — camera image with LiDAR dots + crosshair
         """
         N = hits_w.shape[1]
         colors = np.zeros((N, 3), dtype=np.uint8)
@@ -562,15 +570,25 @@ class NbvPpoEnv(DirectRLEnv):
             return colors, None
 
         rgb_img = (rgb_raw[env_idx] if rgb_raw.ndim == 4 else rgb_raw).cpu().numpy()[:, :, :3].copy()
-        H, W    = rgb_img.shape[:2]
+        H, W = rgb_img.shape[:2]
 
-        cam_pos  = self.camera.data.pos_w[env_idx].cpu().numpy()
-        K        = self.camera.data.intrinsic_matrices[env_idx].cpu().numpy()  # (3,3)
-        quat_ros = self.camera.data.quat_w_ros[env_idx].cpu().numpy()           # (w,x,y,z)
+        # ── camera pose from LiDAR (always current, T_cam_lidar = identity) ──
+        cam_pos = self._intended_lidar_pos_w[env_idx]          # (3,) float32
+        quat_w  = self._intended_lidar_quat_w[env_idx]         # (w,x,y,z) world conv
 
-        qw, qx, qy, qz = quat_ros
-        # R: camera_ros → world.  Row-vector form: pts_cam = (pts_world - t) @ R
-        # equals column form: pts_cam_col = R^T @ (pts_world_col - t_col)
+        # ── intrinsics: prefer camera buffer, fall back to config values ──────
+        K_data = self.camera.data.intrinsic_matrices
+        if K_data is not None and K_data[env_idx].abs().sum() > 0:
+            K = K_data[env_idx].cpu().numpy()
+        else:
+            fl = self.cfg.camera_cfg.spawn.focal_length
+            ha = self.cfg.camera_cfg.spawn.horizontal_aperture
+            fx_k = fl * W / ha
+            K = np.array([[fx_k, 0, W/2.0], [0, fx_k, H/2.0], [0, 0, 1.0]])
+        fx, fy, cx, cy = K[0,0], K[1,1], K[0,2], K[1,2]
+
+        # ── rotation matrix from world-convention quat (R: cam→world) ─────────
+        qw, qx, qy, qz = quat_w
         R = np.array([
             [1-2*(qy*qy+qz*qz),   2*(qx*qy-qw*qz),   2*(qx*qz+qw*qy)],
             [  2*(qx*qy+qw*qz), 1-2*(qx*qx+qz*qz),   2*(qy*qz-qw*qx)],
@@ -579,38 +597,39 @@ class NbvPpoEnv(DirectRLEnv):
 
         # ── diagnostic log (step 1 only) ──────────────────────────────────────
         if self.common_step_counter == 1:
-            plant_w = self._plant_pos_w[env_idx].cpu().numpy()
-            plant_cam = (plant_w - cam_pos) @ R
-            if plant_cam[2] > 0:
-                u_p = K[0,0]*plant_cam[0]/plant_cam[2] + K[0,2]
-                v_p = K[1,1]*plant_cam[1]/plant_cam[2] + K[1,2]
+            plant_w   = self._plant_pos_w[env_idx].cpu().numpy()
+            plant_cam = (plant_w - cam_pos) @ R           # world → cam_world
+            depth = plant_cam[0]
+            if depth > 0.01:
+                u_p = fx * (-plant_cam[1]) / depth + cx
+                v_p = fy * (-plant_cam[2]) / depth + cy
             else:
-                u_p, v_p = -1, -1
+                u_p, v_p = -1.0, -1.0
+            fwd_world = R @ np.array([1., 0., 0.])        # cam +X in world
             print("=" * 60)
-            print("[PROJ DBG] Intrinsic matrix K:")
-            print(f"  fx={K[0,0]:.1f}  fy={K[1,1]:.1f}  cx={K[0,2]:.1f}  cy={K[1,2]:.1f}")
-            print(f"[PROJ DBG] cam_pos={cam_pos.round(3)}  quat_ros={quat_ros.round(3)}")
-            print(f"[PROJ DBG] plant_world={plant_w.round(3)}")
-            print(f"[PROJ DBG] plant_cam_ros={plant_cam.round(3)}")
-            print(f"[PROJ DBG] plant projected → u={u_p:.1f}  v={v_p:.1f}  "
-                  f"(image center: u={W/2:.0f} v={H/2:.0f})")
-            fwd_world = R @ np.array([0., 0., 1.])   # camera +Z in world
-            print(f"[PROJ DBG] camera fwd in world (+Z_ros)={fwd_world.round(3)}")
+            print("[PROJ DBG] Using _intended_lidar pose (not stale camera.data)")
+            print(f"  cam_pos={cam_pos.round(3)}  quat_w={quat_w.round(3)}")
+            print(f"  K: fx={fx:.1f} fy={fy:.1f} cx={cx:.1f} cy={cy:.1f}")
+            print(f"  camera fwd in world (+X_cam)={fwd_world.round(3)}")
+            print(f"  plant_world={plant_w.round(3)}")
+            print(f"  plant_cam  ={plant_cam.round(3)}  (X>0 = in front)")
+            print(f"  plant projected → u={u_p:.1f}  v={v_p:.1f}  "
+                  f"(image {W}×{H}, center={W//2},{H//2})")
             print("=" * 60)
 
         pts          = hits_w[env_idx].cpu().numpy()
         valid_finite = np.isfinite(pts).all(axis=1)
-
-        debug_img = rgb_img.copy()
+        debug_img    = rgb_img.copy()
 
         if valid_finite.any():
-            pts_cam = (pts[valid_finite] - cam_pos) @ R   # world → camera_ros
+            pts_cam  = (pts[valid_finite] - cam_pos) @ R   # world → cam_world
+            in_front = pts_cam[:, 0] > 0.01                # X > 0
 
-            in_front = pts_cam[:, 2] > 0.01
             if in_front.any():
-                pc = pts_cam[in_front]
-                u_f = K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2]
-                v_f = K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]
+                pc  = pts_cam[in_front]
+                # world convention: right=-Y, down=-Z, forward=X
+                u_f = fx * (-pc[:, 1]) / pc[:, 0] + cx
+                v_f = fy * (-pc[:, 2]) / pc[:, 0] + cy
                 u_i = u_f.astype(int)
                 v_i = v_f.astype(int)
                 in_frame = (u_i >= 0) & (u_i < W) & (v_i >= 0) & (v_i < H)
@@ -620,18 +639,17 @@ class NbvPpoEnv(DirectRLEnv):
                 global_idx   = finite_idx[in_front_idx[in_frame]]
                 colors[global_idx] = rgb_img[v_i[in_frame], u_i[in_frame]]
 
-                # ── debug overlay: cyan dots where LiDAR points land ──────────
-                for ui, vi in zip(u_i[in_frame], v_i[in_frame]):
-                    r0, r1 = max(0, vi-2), min(H, vi+3)
-                    c0, c1 = max(0, ui-2), min(W, ui+3)
-                    debug_img[r0:r1, c0:c1] = [0, 255, 255]   # cyan
+                # cyan dots on debug image
+                u_ok, v_ok = u_i[in_frame], v_i[in_frame]
+                for ui, vi in zip(u_ok, v_ok):
+                    debug_img[max(0,vi-2):min(H,vi+3), max(0,ui-2):min(W,ui+3)] = [0, 255, 255]
 
-        # ── draw plant-center crosshair (magenta) ─────────────────────────────
+        # ── magenta crosshair at plant center ─────────────────────────────────
         plant_w   = self._plant_pos_w[env_idx].cpu().numpy()
         plant_cam = (plant_w - cam_pos) @ R
-        if plant_cam[2] > 0.01:
-            u_p = int(K[0,0]*plant_cam[0]/plant_cam[2] + K[0,2])
-            v_p = int(K[1,1]*plant_cam[1]/plant_cam[2] + K[1,2])
+        if plant_cam[0] > 0.01:
+            u_p = int(fx * (-plant_cam[1]) / plant_cam[0] + cx)
+            v_p = int(fy * (-plant_cam[2]) / plant_cam[0] + cy)
             if 0 <= u_p < W and 0 <= v_p < H:
                 sz = 12
                 debug_img[max(0,v_p-sz):min(H,v_p+sz+1), max(0,u_p-1):min(W,u_p+2)] = [255, 0, 255]
