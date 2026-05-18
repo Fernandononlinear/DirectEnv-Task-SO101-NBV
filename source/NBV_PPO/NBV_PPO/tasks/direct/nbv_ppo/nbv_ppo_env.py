@@ -357,7 +357,17 @@ class NbvPpoEnv(DirectRLEnv):
         self._tf_broadcaster.sendTransform(tf_msg)  # broadcaster DINÁMICO, no static
 
     def _setup_scene(self):
-        sim_utils.spawn_ground_plane("/World/ground", sim_utils.GroundPlaneCfg(color=(0.42, 0.26, 0.09)))
+        sim_utils.spawn_ground_plane("/World/ground", sim_utils.GroundPlaneCfg(color=(0.0, 0.0, 0.0)))
+        # Visual soil layer on top of the physics ground plane
+        soil_cfg = sim_utils.MeshCuboidCfg(
+            size=(100.0, 100.0, 0.01),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(139/255, 90/255, 43/255),
+                roughness=0.9,
+                metallic=0.0,
+            ),
+        )
+        soil_cfg.func("/World/ground_visual", soil_cfg, translation=(0.0, 0.0, -0.005))
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
 
