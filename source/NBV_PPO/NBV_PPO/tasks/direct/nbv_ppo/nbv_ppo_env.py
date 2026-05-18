@@ -357,7 +357,7 @@ class NbvPpoEnv(DirectRLEnv):
         self._tf_broadcaster.sendTransform(tf_msg)  # broadcaster DINÁMICO, no static
 
     def _setup_scene(self):
-        sim_utils.spawn_ground_plane("/World/ground", sim_utils.GroundPlaneCfg())
+        sim_utils.spawn_ground_plane("/World/ground", sim_utils.GroundPlaneCfg(color=(0.42, 0.26, 0.09)))
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
 
