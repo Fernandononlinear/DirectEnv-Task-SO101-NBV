@@ -89,7 +89,7 @@ class NbvPpoEnv(DirectRLEnv):
         try:
             import rclpy
             from rclpy.node import Node
-            from sensor_msgs.msg import PointCloud2, PointField
+            from sensor_msgs.msg import PointCloud2, PointField, Image
             from geometry_msgs.msg import PoseStamped, TransformStamped
             from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
             from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
@@ -114,10 +114,11 @@ class NbvPpoEnv(DirectRLEnv):
             self._pose_pub = self._ros_node.create_publisher(PoseStamped, '/nbv/pose_lidar', qos_sensor)
             self._pc_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud', qos_sensor)
             self._pc_fixed_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud_fixed', qos_sensor)
+            self._cam_img_pub = self._ros_node.create_publisher(Image, '/nbv/camera/image_raw', qos_sensor)
             print("[ROS2] Publisher para /clock creado")
             print("[ROS2] Publisher para /nbv/pose_lidar creado")
             print("[ROS2] Publisher para /nbv/plant_pointcloud creado")
-            print("[ROS2] Publisher para /nbv/plant_pointcloud_fixed creado")
+            print("[ROS2] Publisher para /nbv/camera/image_raw creado")
 
             self._tf_broadcaster = TransformBroadcaster(self._ros_node)
             self._static_tf_broadcaster = StaticTransformBroadcaster(self._ros_node)
@@ -512,7 +513,8 @@ class NbvPpoEnv(DirectRLEnv):
                 self._publish_plant_tf_dynamic(stamp)   # world → plant_frame (dinámico)
                 self._publish_lidar_tf_real(stamp)      # world → lidar_frame (real)
                 self._publish_lidar_pose(stamp)
-                self._publish_pointcloud_world(hits_w, stamp)   # en world frame
+                self._publish_pointcloud_world(hits_w, stamp)   # XYZRGB en world frame
+                self._publish_camera_image(stamp)               # imagen RGB de cámara
                 self._publish_cylinder_markers(stamp)
             except Exception as e:
                 print(f"[ROS2] Error publicando: {e}")
@@ -806,6 +808,30 @@ class NbvPpoEnv(DirectRLEnv):
         msg.row_step = 16 * LIDAR_WIDTH
         msg.data = raw_bytes
         self._pc_fixed_pub.publish(msg)
+
+    def _publish_camera_image(self, stamp=None):
+        """Publica la imagen RGB de la cámara env_0 en /nbv/camera/image_raw."""
+        from sensor_msgs.msg import Image as ImageMsg
+        if self.camera.data.output is None or "rgb" not in self.camera.data.output:
+            return
+        rgb_raw = self.camera.data.output["rgb"]
+        if rgb_raw is None:
+            return
+
+        img_np = (rgb_raw[0] if rgb_raw.ndim == 4 else rgb_raw).cpu().numpy()
+        img_rgb = img_np[:, :, :3].astype(np.uint8)   # drop alpha, ensure uint8
+        H, W = img_rgb.shape[:2]
+
+        msg = ImageMsg()
+        msg.header.stamp    = stamp or self._ros_node.get_clock().now().to_msg()
+        msg.header.frame_id = 'lidar_frame'   # camera co-located with lidar
+        msg.height    = H
+        msg.width     = W
+        msg.encoding  = 'rgb8'
+        msg.is_bigendian = False
+        msg.step      = 3 * W
+        msg.data      = img_rgb.tobytes()
+        self._cam_img_pub.publish(msg)
 
     def _publish_lidar_pose(self, stamp=None):
         from geometry_msgs.msg import PoseStamped
