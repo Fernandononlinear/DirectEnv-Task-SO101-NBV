@@ -33,7 +33,6 @@ import sys
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--headless", action="store_true", default=False)
 parser.add_argument("--out", default="data/ground_truth.npz",
                     help="Ruta de salida del archivo .npz")
 parser.add_argument("--resolution", type=float, default=0.05,
