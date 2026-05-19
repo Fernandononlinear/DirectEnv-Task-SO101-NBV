@@ -618,6 +618,18 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.debug_markers.visualize(translations=marker_positions, marker_indices=marker_indices)
 
+        # ── Acumular hits LiDAR en _cloud_buffers para TODOS los envs ─────────
+        # Independiente de ROS — garantiza que la recompensa de coverage funcione
+        # aunque el octree semántico no esté corriendo.
+        for env_idx in range(self.num_envs):
+            pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
+            valid = np.isfinite(pts).all(axis=1)
+            new_pts = pts[valid]
+            if len(new_pts) > 0:
+                buf = self._cloud_buffers[env_idx]
+                merged = np.vstack([buf, new_pts]) if len(buf) > 0 else new_pts
+                self._cloud_buffers[env_idx] = self._voxelize(merged, grid=self._gt_resolution)
+
         return {"policy": obs}
     
     def _project_lidar_to_rgb(self, hits_w: torch.Tensor, env_idx: int = 0):
