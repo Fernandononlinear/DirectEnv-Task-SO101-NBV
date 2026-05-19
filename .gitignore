@@ -82,3 +82,4 @@ debug_segmentation/
 data/pointclouds/
 notebooks/*.npy
 notebooks/.ipynb_checkpoints/
+data/ground_truth*.npz
