@@ -80,6 +80,15 @@ class NbvPpoEnv(DirectRLEnv):
         self._getrle_lock   = threading.Lock()
         self._getrle_available = False
 
+        # Per-env point cloud accumulation buffers (world-frame XYZ, float32)
+        self._cloud_buffers = [np.empty((0, 3), dtype=np.float32)
+                               for _ in range(self.num_envs)]
+
+        # Semantic segmentation proxy (conda pointcept Python, inference only)
+        self._seg_proc      = None
+        self._seg_lock      = threading.Lock()
+        self._seg_available = False
+
         import omni.kit.app
         manager = omni.kit.app.get_app().get_extension_manager()
         manager.set_extension_enabled_immediate("isaacsim.ros2.bridge", True)
@@ -116,9 +125,11 @@ class NbvPpoEnv(DirectRLEnv):
             self._pc_fixed_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud_fixed', qos_sensor)
             self._cam_img_pub   = self._ros_node.create_publisher(Image, '/nbv/camera/image_raw', qos_sensor)
             self._cam_debug_pub = self._ros_node.create_publisher(Image, '/nbv/camera/debug',     qos_sensor)
+            self._semantic_pub  = self._ros_node.create_publisher(PointCloud2, '/nbv/semantic_pointcloud', qos_sensor)
             print("[ROS2] Publisher para /clock creado")
             print("[ROS2] Publisher para /nbv/pose_lidar creado")
             print("[ROS2] Publisher para /nbv/plant_pointcloud creado")
+            print("[ROS2] Publisher para /nbv/semantic_pointcloud creado")
             print("[ROS2] Publisher para /nbv/camera/image_raw creado")
 
             self._tf_broadcaster = TransformBroadcaster(self._ros_node)
@@ -196,6 +207,42 @@ class NbvPpoEnv(DirectRLEnv):
             except Exception as e:
                 print(f"[ROS2] GetRLE proxy no disponible: {e}")
                 self._getrle_available = False
+
+            # ── Semantic segmentation proxy (conda pointcept, Python 3.8) ──
+            try:
+                _seg_script = _os.path.join(
+                    _os.path.dirname(_os.path.abspath(__file__)),
+                    "semantic_seg_proxy.py"
+                )
+                _conda_python = '/home/fondecyt/anaconda3/envs/pointcept/bin/python'
+                # Minimal env: NO ROS2, NO Isaac paths — just conda pointcept
+                _seg_env = {
+                    "HOME":  _os.environ.get("HOME", ""),
+                    "USER":  _os.environ.get("USER", ""),
+                    "PATH":  f"/home/fondecyt/anaconda3/envs/pointcept/bin:/usr/bin:/bin",
+                    "LANG":  _os.environ.get("LANG", "en_US.UTF-8"),
+                    "CONDA_PREFIX": "/home/fondecyt/anaconda3/envs/pointcept",
+                }
+                self._seg_proc = _sp.Popen(
+                    [_conda_python, _seg_script],
+                    stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.PIPE,
+                    env=_seg_env,
+                )
+                def _pipe_seg_stderr(proc):
+                    for line in proc.stderr:
+                        print("[seg-proxy]", line.decode(errors="replace").rstrip())
+                threading.Thread(target=_pipe_seg_stderr,
+                                 args=(self._seg_proc,), daemon=True).start()
+                # Give model time to load (~5 s for PTv3)
+                import time as _time2
+                _time2.sleep(6.0)
+                if self._seg_proc.poll() is not None:
+                    raise RuntimeError("seg proxy exited during load")
+                self._seg_available = True
+                print("[SEG] Semantic segmentation proxy iniciado OK")
+            except Exception as e:
+                print(f"[SEG] Proxy no disponible: {e}")
+                self._seg_available = False
 
             self._ros_thread = threading.Thread(
                 target=rclpy.spin,
@@ -524,9 +571,10 @@ class NbvPpoEnv(DirectRLEnv):
                 self._publish_plant_tf_dynamic(stamp)   # world → plant_frame (dinámico)
                 self._publish_lidar_tf_real(stamp)      # world → lidar_frame (real)
                 self._publish_lidar_pose(stamp)
-                self._publish_pointcloud_world(hits_w, stamp)   # XYZRGB en world frame
+                self._publish_pointcloud_world(hits_w, stamp)   # XYZRGB en world frame (per-view)
                 self._publish_camera_image(stamp)               # imagen RGB de cámara
                 self._publish_cylinder_markers(stamp)
+                self._accumulate_and_segment(hits_w, stamp)     # nube acumulada + segmentación
             except Exception as e:
                 print(f"[ROS2] Error publicando: {e}")
 
@@ -1100,6 +1148,141 @@ class NbvPpoEnv(DirectRLEnv):
 
         return obs_tensor
 
+    # ── Semantic accumulation + segmentation ─────────────────────────────── #
+
+    def _voxelize(self, coord: np.ndarray, grid: float = 0.01) -> np.ndarray:
+        """Average-pool coordinates inside each voxel cell."""
+        vox  = np.floor(coord / grid).astype(np.int64)
+        keys = vox[:, 0] * 10**12 + vox[:, 1] * 10**6 + vox[:, 2]
+        _, inv = np.unique(keys, return_inverse=True)
+        n = inv.max() + 1
+        out = np.zeros((n, 3), dtype=np.float32)
+        np.add.at(out, inv, coord)
+        counts = np.bincount(inv, minlength=n).astype(np.float32)
+        return out / counts[:, None]
+
+    def _accumulate_and_segment(self, hits_w: torch.Tensor, stamp=None) -> None:
+        """
+        Acumula los hits LiDAR del env 0 en un buffer de voxeles, ejecuta el
+        modelo 4c-xyz-nbv-w2 sobre la nube acumulada y publica el resultado en
+        /nbv/semantic_pointcloud para que el octree semántico se actualice.
+
+        Sólo procesa env 0 (mismo comportamiento que el resto de publishers).
+        """
+        # ── extraer puntos válidos del env 0 ──────────────────────────────
+        pts   = hits_w[0].cpu().numpy().astype(np.float32)
+        valid = np.isfinite(pts).all(axis=1)
+        new_pts = pts[valid]
+        if len(new_pts) == 0:
+            return
+
+        # ── acumular en buffer de voxeles ─────────────────────────────────
+        buf = self._cloud_buffers[0]
+        if len(buf) == 0:
+            merged = new_pts
+        else:
+            merged = np.vstack([buf, new_pts])
+        self._cloud_buffers[0] = self._voxelize(merged, grid=0.01)
+        buf = self._cloud_buffers[0]
+
+        N = len(buf)
+        if N < 50 or not self._seg_available or self._seg_proc is None:
+            return
+
+        # ── enviar al proxy de segmentación (big-endian stdin/stdout) ─────
+        import struct as _struct
+        payload = _struct.pack('!I', N) + buf.astype('>f4').tobytes()
+        try:
+            with self._seg_lock:
+                self._seg_proc.stdin.write(payload)
+                self._seg_proc.stdin.flush()
+                expected = N * 4
+                raw = b''
+                while len(raw) < expected:
+                    chunk = self._seg_proc.stdout.read(expected - len(raw))
+                    if not chunk:
+                        raise EOFError('seg proxy stdout cerrado')
+                    raw += chunk
+            labels_4 = np.frombuffer(raw, dtype='>i4').astype(np.int32)
+        except Exception as e:
+            print(f"[SEG] Error comunicación proxy: {e}")
+            self._seg_available = False
+            return
+
+        self._publish_semantic_cloud(buf, labels_4, stamp)
+
+        if self.common_step_counter % 50 == 0:
+            total = len(labels_4)
+            class_names = ['Stem', 'Leaf', 'Tassel', 'Corn']
+            dist = {nm: int((labels_4 == i).sum()) for i, nm in enumerate(class_names)
+                    if (labels_4 == i).any()}
+            print(f"[SEG acc] step={self.common_step_counter} N_acc={total} dist={dist}")
+
+    def _publish_semantic_cloud(self, coord: np.ndarray, labels_4cls: np.ndarray,
+                                stamp=None) -> None:
+        """
+        Publica la nube acumulada segmentada en /nbv/semantic_pointcloud.
+
+        Remapeo de clases (nuestro 4-class → 6-class del octree):
+          0 Stem  → 1   [  0, 128,   0]
+          1 Leaf  → 2   [  0, 255,   0]
+          2 Tassel→ 3   [128,  64,   0]
+          3 Corn  → 4   [255, 165,   0]
+        """
+        from sensor_msgs.msg import PointCloud2, PointField
+
+        # Remap 4-class → 6-class
+        REMAP_4_TO_6 = np.array([1, 2, 3, 4], dtype=np.int32)
+        labels_6 = REMAP_4_TO_6[np.clip(labels_4cls, 0, 3)]
+
+        # Class colors matching ptv3_node.py CLASS_COLORS (6-class palette)
+        CLASS_COLORS = np.array([
+            [255, 215,   0],   # 0 Soil   (unused)
+            [  0, 128,   0],   # 1 Stem
+            [  0, 255,   0],   # 2 Leaf
+            [128,  64,   0],   # 3 Tassel
+            [255, 165,   0],   # 4 Corn
+            [128,   0, 128],   # 5 Pot    (unused)
+        ], dtype=np.uint32)
+
+        rgb_u32 = (
+            (CLASS_COLORS[labels_6, 0] << 16) |
+            (CLASS_COLORS[labels_6, 1] <<  8) |
+             CLASS_COLORS[labels_6, 2]
+        ).astype(np.uint32)
+        rgb_f32 = rgb_u32.view(np.float32)
+
+        N  = len(coord)
+        dt = np.dtype([('x', np.float32), ('y', np.float32), ('z', np.float32),
+                       ('rgb', np.float32), ('semantic_color', np.float32)])
+        arr = np.zeros(N, dtype=dt)
+        arr['x']              = coord[:, 0]
+        arr['y']              = coord[:, 1]
+        arr['z']              = coord[:, 2]
+        arr['rgb']            = rgb_f32
+        arr['semantic_color'] = rgb_f32   # same bits, read by octomap for class extraction
+
+        msg = PointCloud2()
+        msg.header.stamp    = stamp or self._ros_node.get_clock().now().to_msg()
+        msg.header.frame_id = 'world'
+        msg.height    = 1
+        msg.width     = N
+        msg.is_dense     = True
+        msg.is_bigendian = False
+        msg.fields = [
+            PointField(name='x',              offset=0,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='y',              offset=4,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='z',              offset=8,  datatype=PointField.FLOAT32, count=1),
+            PointField(name='rgb',            offset=12, datatype=PointField.FLOAT32, count=1),
+            PointField(name='semantic_color', offset=16, datatype=PointField.FLOAT32, count=1),
+        ]
+        msg.point_step = 20
+        msg.row_step   = 20 * N
+        msg.data       = arr.tobytes()
+        self._semantic_pub.publish(msg)
+
+    # ─────────────────────────────────────────────────────────────────────── #
+
     def _get_rewards(self) -> torch.Tensor:
         scale_step_penalty = self.cfg.rew_scale_alive
         scale_points_seen  = self.cfg.rew_scale_points
@@ -1186,3 +1369,7 @@ class NbvPpoEnv(DirectRLEnv):
             self._intended_lidar_quat_w[env_idx] = quat
 
         self.movement_count_buf[env_ids] = 0
+
+        # Limpiar buffer de acumulación para los envs reseteados
+        for env_idx in env_ids:
+            self._cloud_buffers[env_idx] = np.empty((0, 3), dtype=np.float32)
