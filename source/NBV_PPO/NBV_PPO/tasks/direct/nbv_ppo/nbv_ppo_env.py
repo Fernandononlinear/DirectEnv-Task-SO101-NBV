@@ -618,17 +618,25 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.debug_markers.visualize(translations=marker_positions, marker_indices=marker_indices)
 
-        # ── Acumular hits LiDAR en _cloud_buffers para TODOS los envs ─────────
-        # Independiente de ROS — garantiza que la recompensa de coverage funcione
-        # aunque el octree semántico no esté corriendo.
-        for env_idx in range(self.num_envs):
-            pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
-            valid = np.isfinite(pts).all(axis=1)
-            new_pts = pts[valid]
-            if len(new_pts) > 0:
-                buf = self._cloud_buffers[env_idx]
-                merged = np.vstack([buf, new_pts]) if len(buf) > 0 else new_pts
-                self._cloud_buffers[env_idx] = self._voxelize(merged, grid=self._gt_resolution)
+        # ── Acumular cobertura GT directamente desde hits LiDAR crudos ───────
+        # Usar los hits RAW (no el cloud buffer voxelizado) para evitar error
+        # de origen: _voxelize usa origin=0, pero el GT usa gt_origin distinto.
+        # Los centroides promediados caen en voxeles GT incorrectos (~13% pérdida).
+        # Acumulamos directamente en _covered_per_env con el mismo grid del GT.
+        if self._gt_size > 0:
+            for env_idx in range(self.num_envs):
+                pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
+                valid = np.isfinite(pts).all(axis=1)
+                new_pts = pts[valid]
+                if len(new_pts) > 0:
+                    idx = np.floor(
+                        (new_pts - self._gt_origin) / self._gt_resolution
+                    ).astype(np.int32)
+                    covered = self._covered_per_env[env_idx]
+                    for row in idx:
+                        t = (int(row[0]), int(row[1]), int(row[2]))
+                        if t in self._gt_set:
+                            covered.add(t)
 
         return {"policy": obs}
     
@@ -1332,22 +1340,12 @@ class NbvPpoEnv(DirectRLEnv):
         print(f"[GT] Cargado: {self._gt_size} voxels @ {self._gt_resolution}m desde {gt_path}")
 
     def _update_coverage(self, env_idx: int) -> float:
+        """Devuelve el recall actual (fracción de GT cubierta).
+        La acumulación ocurre en _get_observations directamente desde hits crudos.
         """
-        Voxeliza _cloud_buffers[env_idx] al grid GT y actualiza _covered_per_env.
-        Devuelve el recall actual (fracción de GT cubierta).
-        """
-        hits = self._cloud_buffers[env_idx]   # (N, 3) float32
-        if len(hits) == 0 or self._gt_size == 0:
+        if self._gt_size == 0:
             return 0.0
-        indices = np.floor(
-            (hits - self._gt_origin) / self._gt_resolution
-        ).astype(np.int32)
-        covered = self._covered_per_env[env_idx]
-        for row in indices:
-            t = (int(row[0]), int(row[1]), int(row[2]))
-            if t in self._gt_set:
-                covered.add(t)
-        return len(covered) / self._gt_size
+        return len(self._covered_per_env[env_idx]) / self._gt_size
 
     def _get_rewards(self) -> torch.Tensor:
         rewards = torch.full((self.num_envs,), self.cfg.rew_scale_alive,
