@@ -83,3 +83,4 @@ data/pointclouds/
 notebooks/*.npy
 notebooks/.ipynb_checkpoints/
 data/ground_truth*.npz
+data/ground_truth_cloud.npy

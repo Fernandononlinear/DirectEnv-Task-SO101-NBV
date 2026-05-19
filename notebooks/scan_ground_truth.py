@@ -30,8 +30,14 @@ import sys
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="Ground-truth LiDAR scan")
-parser.add_argument("--out",        default="data/ground_truth.npz")
-parser.add_argument("--resolution", type=float, default=0.05)
+parser.add_argument("--out",        default="data/ground_truth.npz",
+                    help="Voxel grid de ocupación (.npz)")
+parser.add_argument("--out_cloud",  default="data/ground_truth_cloud.npy",
+                    help="Nube densa para F1-Score (.npy), (M,3) float32")
+parser.add_argument("--resolution", type=float, default=0.05,
+                    help="Resolución voxel grid para comparación de ocupación")
+parser.add_argument("--rho",        type=float, default=0.05,
+                    help="Umbral ρ para deduplicar la nube GT (=resolución LiDAR ~0.02m o voxel 0.05m)")
 parser.add_argument("--n_theta",    type=int,   default=36,
                     help="Posiciones angulares uniformes (default 36 → cada 10°)")
 parser.add_argument("--n_z",        type=int,   default=10,
@@ -56,14 +62,19 @@ from NBV_PPO.tasks.direct.nbv_ppo.nbv_ppo_env    import NbvPpoEnv
 
 # ── parámetros ────────────────────────────────────────────────────────────────
 RESOLUTION   = args.resolution
+RHO          = args.rho
 N_THETA      = args.n_theta
 N_Z          = args.n_z
 STEPS_PER    = args.steps_per_pos
-OUT_PATH     = os.path.expanduser(
-    args.out if os.path.isabs(args.out)
-    else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                      args.out)
-)
+
+def _abs_path(rel):
+    return os.path.expanduser(
+        rel if os.path.isabs(rel)
+        else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), rel)
+    )
+
+OUT_PATH       = _abs_path(args.out)
+OUT_CLOUD_PATH = _abs_path(args.out_cloud)
 os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
 
 
@@ -142,19 +153,34 @@ def main():
     print()
 
     # ── voxelización y guardado ───────────────────────────────────────────────
-    cloud  = np.concatenate(all_hits, axis=0)
+    cloud = np.concatenate(all_hits, axis=0)
     print(f"[GT] Total hits acumulados: {len(cloud)}")
 
+    # 1) Voxel grid a RESOLUTION (0.05m) — para comparación de ocupación
     voxels, vox_origin = _voxelize(cloud, RESOLUTION)
-    print(f"[GT] Voxels únicos: {len(voxels)}")
-
+    print(f"[GT] Voxels únicos @ {RESOLUTION}m : {len(voxels)}")
     np.savez(OUT_PATH,
              voxels=voxels,
              origin=vox_origin,
              resolution=np.float32(RESOLUTION))
+    print(f"[GT] Guardado voxel grid → {OUT_PATH}")
 
-    print(f"[GT] Guardado → {OUT_PATH}")
-    print(f"     origin={vox_origin.round(3)}  shape={voxels.shape}")
+    # 2) Nube densa deduplicada a RHO — para F1-Score sobre point clouds
+    #    Se voxeliza con la resolución ρ para eliminar duplicados manteniendo densidad
+    cloud_voxels, cloud_origin = _voxelize(cloud, RHO)
+    gt_cloud = (cloud_origin + (cloud_voxels + 0.5) * RHO).astype(np.float32)
+    np.save(OUT_CLOUD_PATH, gt_cloud)
+    print(f"[GT] Guardado nube densa  → {OUT_CLOUD_PATH}")
+    print(f"     {len(gt_cloud)} puntos @ ρ={RHO}m  shape={gt_cloud.shape}")
+
+    print("\n[GT] Resumen:")
+    print(f"     Voxel grid : {OUT_PATH}   ({len(voxels)} voxels, res={RESOLUTION}m)")
+    print(f"     Point cloud: {OUT_CLOUD_PATH}  ({len(gt_cloud)} pts, ρ={RHO}m)")
+    print(f"\n     F1-Score snippet:")
+    print(f"       gt  = np.load('{OUT_CLOUD_PATH}')   # (M,3)")
+    print(f"       rec = <nube reconstruida>            # (N,3)")
+    print(f"       rho = {RHO}")
+    print(f"       # usar scipy.spatial.KDTree para precision/recall")
 
     env.close()
     simulation_app.close()
