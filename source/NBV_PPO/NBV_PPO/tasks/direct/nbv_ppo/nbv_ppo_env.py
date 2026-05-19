@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import torch
 from collections.abc import Sequence
+from collections import deque
 
 import isaaclab.sim as sim_utils
 from isaaclab.envs import DirectRLEnv
@@ -72,12 +73,21 @@ class NbvPpoEnv(DirectRLEnv):
 
         # ── Ground-truth coverage tracking ────────────────────────────────────
         self._load_gt_voxels()
-        # Per-env: set of GT voxel indices already covered this episode
         self._covered_per_env: list[set] = [set() for _ in range(self.num_envs)]
-        # Per-env: recall at the previous step (for Δrecall reward)
-        self._prev_recall = np.zeros(self.num_envs, dtype=np.float32)
-        # Per-env: flag set when success threshold reached (to award bonus once)
-        self._success_awarded = np.zeros(self.num_envs, dtype=bool)
+        self._prev_recall      = np.zeros(self.num_envs, dtype=np.float32)
+        self._success_awarded  = np.zeros(self.num_envs, dtype=bool)
+
+        # Per-env episode-level metric accumulators
+        self._ep_ig_sum   = np.zeros(self.num_envs, dtype=np.float32)  # cumulative Δrecall
+        self._ep_zero_ig  = np.zeros(self.num_envs, dtype=np.int32)    # steps with Δ≈0
+        self._ep_steps    = np.zeros(self.num_envs, dtype=np.int32)    # steps this episode
+        self._views_to_80 = np.full(self.num_envs, -1, dtype=np.int32) # step when recall≥0.80
+
+        # Ring buffers for episode-level metrics (logged as running mean)
+        _buf = lambda: deque(maxlen=200)
+        self._mbuf_coverage = _buf()  # coverage_at_termination
+        self._mbuf_views80  = _buf()  # views_to_80 (-1 → max_movements if not reached)
+        self._mbuf_ep_steps = _buf()  # episode length in steps
 
         # Solución 2: tracking de la posición INTENCIONAL del lidar
         # (evita el lag de 1 step entre XFormPrim y lidar.data.pos_w)
@@ -1330,16 +1340,28 @@ class NbvPpoEnv(DirectRLEnv):
     def _get_rewards(self) -> torch.Tensor:
         rewards = torch.full((self.num_envs,), self.cfg.rew_scale_alive,
                              device=self.device)
+        ig_step       = np.zeros(self.num_envs, dtype=np.float32)
+        redundant_step = np.zeros(self.num_envs, dtype=np.float32)
 
         for env_idx in range(self.num_envs):
-            recall      = self._update_coverage(env_idx)
-            delta       = float(recall - self._prev_recall[env_idx])
+            recall = self._update_coverage(env_idx)
+            delta  = float(recall - self._prev_recall[env_idx])
             self._prev_recall[env_idx] = recall
 
-            # Recompensa densa: ganancia de cobertura este paso
             rewards[env_idx] += delta * self.cfg.rew_scale_coverage
 
-            # Bonus de éxito (una sola vez por episodio)
+            # Per-episode accumulators
+            self._ep_steps[env_idx]  += 1
+            self._ep_ig_sum[env_idx] += delta
+            is_redundant = 1.0 if delta < 1e-5 else 0.0
+            self._ep_zero_ig[env_idx] += int(is_redundant)
+            if recall >= 0.80 and self._views_to_80[env_idx] < 0:
+                self._views_to_80[env_idx] = int(self.movement_count_buf[env_idx].item())
+
+            ig_step[env_idx]        = delta
+            redundant_step[env_idx] = is_redundant
+
+            # Success bonus (once per episode)
             if recall >= self.cfg.f1_success_threshold and not self._success_awarded[env_idx]:
                 self._success_awarded[env_idx] = True
                 remaining_frac = 1.0 - (
@@ -1354,28 +1376,38 @@ class NbvPpoEnv(DirectRLEnv):
                       f"/{self.cfg.max_movements}  "
                       f"bonus={self.cfg.rew_scale_success + self.cfg.rew_scale_efficiency * remaining_frac:.2f}")
 
-            # Penalidad por timeout sin éxito
+            # Timeout penalty (no success)
             if (self.movement_count_buf[env_idx].item() >= self.cfg.max_movements
                     and not self._success_awarded[env_idx]):
                 rewards[env_idx] += self.cfg.rew_scale_timeout
+
+        # ── Log to tensorboard via extras["log"] ──────────────────────────────
+        log = self.extras.setdefault("log", {})
+        log["metrics/ig_per_step"]        = float(np.mean(ig_step))
+        log["metrics/redundant_ratio"]    = float(np.mean(redundant_step))
+        log["metrics/recall_mean"]        = float(np.mean(self._prev_recall))
+        if self._mbuf_coverage:
+            log["episode/coverage_at_termination"] = float(np.mean(self._mbuf_coverage))
+            log["episode/views_to_80"]             = float(np.mean(self._mbuf_views80))
+            log["episode/steps"]                   = float(np.mean(self._mbuf_ep_steps))
 
         return rewards
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.movement_count_buf >= self.cfg.max_movements
+        success  = torch.tensor(self._success_awarded, dtype=torch.bool, device=self.device)
+        done     = success | time_out
 
-        # Terminación exitosa: todos los envs que alcanzaron el umbral
-        success = torch.tensor(
-            self._success_awarded, dtype=torch.bool, device=self.device
-        )
+        # Push episode-level metrics to ring buffers for any finishing env
+        if done.any():
+            for env_idx in done.nonzero(as_tuple=True)[0].cpu().tolist():
+                steps = max(int(self._ep_steps[env_idx]), 1)
+                self._mbuf_coverage.append(float(self._prev_recall[env_idx]))
+                v80 = self._views_to_80[env_idx]
+                self._mbuf_views80.append(float(v80 if v80 >= 0 else self.cfg.max_movements))
+                self._mbuf_ep_steps.append(float(steps))
 
-        # Penalidad por timeout (sin éxito)
-        timeout_no_success = time_out & ~success
-        if timeout_no_success.any():
-            # Se aplica en el próximo _get_rewards via reset, pero lo logueamos
-            pass
-
-        died = success  # terminar el episodio al alcanzar 90%
+        died = success
         return died, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
@@ -1442,9 +1474,13 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.movement_count_buf[env_ids] = 0
 
-        # Limpiar buffer de acumulación y coverage tracking para los envs reseteados
+        # Limpiar buffer de acumulación y todos los contadores por episodio
         for env_idx in env_ids:
-            self._cloud_buffers[env_idx] = np.empty((0, 3), dtype=np.float32)
+            self._cloud_buffers[env_idx]   = np.empty((0, 3), dtype=np.float32)
             self._covered_per_env[env_idx] = set()
-            self._prev_recall[env_idx] = 0.0
+            self._prev_recall[env_idx]     = 0.0
             self._success_awarded[env_idx] = False
+            self._ep_ig_sum[env_idx]       = 0.0
+            self._ep_zero_ig[env_idx]      = 0
+            self._ep_steps[env_idx]        = 0
+            self._views_to_80[env_idx]     = -1
