@@ -1381,20 +1381,20 @@ class NbvPpoEnv(DirectRLEnv):
                     and not self._success_awarded[env_idx]):
                 rewards[env_idx] += self.cfg.rew_scale_timeout
 
-        # ── Log to tensorboard via extras["episode"] ──────────────────────────
-        # SKRL reads infos["episode"] (environment_info default) and requires
-        # scalar torch.Tensor values; it logs them as "Info / <key>".
+        # ── Log to tensorboard via extras["log"] ──────────────────────────────
+        # skrl_ppo_cfg.yaml sets environment_info: log → trainer reads infos["log"].
+        # Values must be scalar torch.Tensor; logged as "Info / <key>".
         def _t(v):
             return torch.tensor(v, dtype=torch.float32, device=self.device)
 
-        ep = self.extras.setdefault("episode", {})
-        ep["metrics/ig_per_step"]     = _t(float(np.mean(ig_step)))
-        ep["metrics/redundant_ratio"] = _t(float(np.mean(redundant_step)))
-        ep["metrics/recall_mean"]     = _t(float(np.mean(self._prev_recall)))
+        log = self.extras.setdefault("log", {})
+        log["metrics/ig_per_step"]     = _t(float(np.mean(ig_step)))
+        log["metrics/redundant_ratio"] = _t(float(np.mean(redundant_step)))
+        log["metrics/recall_mean"]     = _t(float(np.mean(self._prev_recall)))
         if self._mbuf_coverage:
-            ep["episode/coverage_at_termination"] = _t(float(np.mean(self._mbuf_coverage)))
-            ep["episode/views_to_80"]             = _t(float(np.mean(self._mbuf_views80)))
-            ep["episode/steps"]                   = _t(float(np.mean(self._mbuf_ep_steps)))
+            log["episode/coverage_at_termination"] = _t(float(np.mean(self._mbuf_coverage)))
+            log["episode/views_to_80"]             = _t(float(np.mean(self._mbuf_views80)))
+            log["episode/steps"]                   = _t(float(np.mean(self._mbuf_ep_steps)))
 
         return rewards
 
