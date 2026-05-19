@@ -40,7 +40,6 @@ MultiMeshRayCasterSensor = MultiMeshRayCasterCfg(
     prim_path="/World/envs/env_.*/Lidar",
     mesh_prim_paths=[
         "/World/envs/env_.*/Maiz",
-        "/World/ground",
     ],
     update_period=0.02,
     max_distance=10.0,

@@ -80,3 +80,5 @@ debug_segmentation/
 *.pdf
 *.gv
 data/pointclouds/
+notebooks/*.npy
+notebooks/.ipynb_checkpoints/
