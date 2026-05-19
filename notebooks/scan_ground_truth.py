@@ -20,9 +20,9 @@ Comparación con el octree de training:
 
 Uso:
   cd ~/NBV/NBV_PPO
-  ./isaaclab.sh -p notebooks/scan_ground_truth.py
-  ./isaaclab.sh -p notebooks/scan_ground_truth.py --headless
-  ./isaaclab.sh -p notebooks/scan_ground_truth.py --out data/ground_truth.npz
+  python notebooks/scan_ground_truth.py --headless
+  python notebooks/scan_ground_truth.py --headless --out data/ground_truth.npz
+  python notebooks/scan_ground_truth.py --headless --n_theta 72 --n_z 15
 """
 
 import argparse
@@ -33,7 +33,7 @@ import sys
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--headless", action="store_true", default=True)
+parser.add_argument("--headless", action="store_true", default=False)
 parser.add_argument("--out", default="data/ground_truth.npz",
                     help="Ruta de salida del archivo .npz")
 parser.add_argument("--resolution", type=float, default=0.05,
