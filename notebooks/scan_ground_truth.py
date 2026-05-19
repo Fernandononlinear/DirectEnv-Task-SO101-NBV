@@ -59,6 +59,7 @@ from isaaclab.sensors.ray_caster.patterns.patterns_cfg import LidarPatternCfg
 from isaaclab.sensors.ray_caster import RayCasterCfg
 from isaaclab.assets import RigidObject, RigidObjectCfg
 from isaaclab.utils.math import quat_from_euler_xyz
+import isaaclab.sim.utils.prims as prim_utils
 from isaacsim.core.prims import XFormPrim
 
 # ── parámetros de la escena (deben coincidir con nbv_ppo_env_cfg.py) ──────────
@@ -137,6 +138,10 @@ def main():
             pos=tuple(PLANT_POS), rot=PLANT_ROT),
     )
     plant = RigidObject(plant_cfg)
+
+    # El prim del LiDAR debe existir antes de instanciar el sensor
+    prim_utils.create_prim("/World/Lidar", prim_type="Xform",
+                           translation=tuple(PLANT_POS + np.array([CYLINDER_R, 0, CYLINDER_H/2])))
 
     # LiDAR
     lidar_cfg = MultiMeshRayCasterCfg(
