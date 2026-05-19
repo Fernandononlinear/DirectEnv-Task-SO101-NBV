@@ -117,8 +117,17 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     nbv_cylinder_height = 2.5
     nbv_n_positions = 100
 
+    # Ground-truth coverage
+    gt_path = "/home/fondecyt/NBV/NBV_PPO/data/ground_truth.npz"
+    f1_success_threshold = 0.90   # episodio exitoso al alcanzar 90% recall
+
     # reward scales
-    rew_scale_alive = -0.01
-    rew_scale_points = 0.001
-    rew_scale_classes = 0.005
-    rew_scale_terminated = -2.0
+    rew_scale_alive      = -0.05  # penalidad por paso (incentiva eficiencia)
+    rew_scale_coverage   =  2.0   # por cada 1% de recall nuevo (Δrecall × scale)
+    rew_scale_success    = 10.0   # bonus al alcanzar f1_success_threshold
+    rew_scale_efficiency =  5.0   # bonus adicional escalado por pasos restantes
+    rew_scale_timeout    = -2.0   # penalidad si agota max_movements sin éxito
+    # legacy (mantenidos para no romper código existente)
+    rew_scale_points  = 0.0
+    rew_scale_classes = 0.0
+    rew_scale_terminated = 0.0

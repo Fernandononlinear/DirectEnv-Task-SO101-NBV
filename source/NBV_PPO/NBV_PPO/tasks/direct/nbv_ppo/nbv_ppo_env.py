@@ -70,6 +70,15 @@ class NbvPpoEnv(DirectRLEnv):
 
         self._generate_cylinder_positions()
 
+        # ── Ground-truth coverage tracking ────────────────────────────────────
+        self._load_gt_voxels()
+        # Per-env: set of GT voxel indices already covered this episode
+        self._covered_per_env: list[set] = [set() for _ in range(self.num_envs)]
+        # Per-env: recall at the previous step (for Δrecall reward)
+        self._prev_recall = np.zeros(self.num_envs, dtype=np.float32)
+        # Per-env: flag set when success threshold reached (to award bonus once)
+        self._success_awarded = np.zeros(self.num_envs, dtype=bool)
+
         # Solución 2: tracking de la posición INTENCIONAL del lidar
         # (evita el lag de 1 step entre XFormPrim y lidar.data.pos_w)
         self._intended_lidar_pos_w = np.tile(self.initial_position, (self.num_envs, 1))
@@ -1283,27 +1292,90 @@ class NbvPpoEnv(DirectRLEnv):
 
     # ─────────────────────────────────────────────────────────────────────── #
 
+    def _load_gt_voxels(self):
+        """Carga el voxel grid GT y construye el set de índices para comparación O(1)."""
+        gt_path = self.cfg.gt_path
+        if not os.path.exists(gt_path):
+            print(f"[GT] ADVERTENCIA: no se encontró {gt_path}. Recall = 0 siempre.")
+            self._gt_set        = set()
+            self._gt_origin     = np.zeros(3, dtype=np.float32)
+            self._gt_resolution = 0.05
+            self._gt_size       = 1
+            return
+        gt = np.load(gt_path)
+        self._gt_set        = set(map(tuple, gt['voxels'].tolist()))
+        self._gt_origin     = gt['origin'].astype(np.float32)
+        self._gt_resolution = float(gt['resolution'])
+        self._gt_size       = len(self._gt_set)
+        print(f"[GT] Cargado: {self._gt_size} voxels @ {self._gt_resolution}m desde {gt_path}")
+
+    def _update_coverage(self, env_idx: int) -> float:
+        """
+        Voxeliza _cloud_buffers[env_idx] al grid GT y actualiza _covered_per_env.
+        Devuelve el recall actual (fracción de GT cubierta).
+        """
+        hits = self._cloud_buffers[env_idx]   # (N, 3) float32
+        if len(hits) == 0 or self._gt_size == 0:
+            return 0.0
+        indices = np.floor(
+            (hits - self._gt_origin) / self._gt_resolution
+        ).astype(np.int32)
+        covered = self._covered_per_env[env_idx]
+        for row in indices:
+            t = (int(row[0]), int(row[1]), int(row[2]))
+            if t in self._gt_set:
+                covered.add(t)
+        return len(covered) / self._gt_size
+
     def _get_rewards(self) -> torch.Tensor:
-        scale_step_penalty = self.cfg.rew_scale_alive
-        scale_points_seen  = self.cfg.rew_scale_points
-        scale_target_class = self.cfg.rew_scale_classes
+        rewards = torch.full((self.num_envs,), self.cfg.rew_scale_alive,
+                             device=self.device)
 
-        rew_step = torch.full((self.num_envs,), scale_step_penalty, device=self.device)
+        for env_idx in range(self.num_envs):
+            recall      = self._update_coverage(env_idx)
+            delta       = float(recall - self._prev_recall[env_idx])
+            self._prev_recall[env_idx] = recall
 
-        hits_w = self.lidar.data.ray_hits_w
-        valid_hits_mask  = torch.isfinite(hits_w).all(dim=-1)
-        valid_points_count = valid_hits_mask.sum(dim=-1).float()
-        rew_points = valid_points_count * scale_points_seen
+            # Recompensa densa: ganancia de cobertura este paso
+            rewards[env_idx] += delta * self.cfg.rew_scale_coverage
 
-        # Semantic class reward from GetRLE observation (replaces PointNet clases_predichas)
-        rew_classes = self._semantic_reward_buf * scale_target_class
+            # Bonus de éxito (una sola vez por episodio)
+            if recall >= self.cfg.f1_success_threshold and not self._success_awarded[env_idx]:
+                self._success_awarded[env_idx] = True
+                remaining_frac = 1.0 - (
+                    self.movement_count_buf[env_idx].item() / self.cfg.max_movements
+                )
+                rewards[env_idx] += (
+                    self.cfg.rew_scale_success
+                    + self.cfg.rew_scale_efficiency * remaining_frac
+                )
+                print(f"[GT] env={env_idx} ✓ recall={recall:.3f} "
+                      f"steps={self.movement_count_buf[env_idx].item()}"
+                      f"/{self.cfg.max_movements}  "
+                      f"bonus={self.cfg.rew_scale_success + self.cfg.rew_scale_efficiency * remaining_frac:.2f}")
 
-        total_reward = rew_step + rew_points + rew_classes
-        return total_reward
+            # Penalidad por timeout sin éxito
+            if (self.movement_count_buf[env_idx].item() >= self.cfg.max_movements
+                    and not self._success_awarded[env_idx]):
+                rewards[env_idx] += self.cfg.rew_scale_timeout
+
+        return rewards
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.movement_count_buf >= self.cfg.max_movements
-        died = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
+        # Terminación exitosa: todos los envs que alcanzaron el umbral
+        success = torch.tensor(
+            self._success_awarded, dtype=torch.bool, device=self.device
+        )
+
+        # Penalidad por timeout (sin éxito)
+        timeout_no_success = time_out & ~success
+        if timeout_no_success.any():
+            # Se aplica en el próximo _get_rewards via reset, pero lo logueamos
+            pass
+
+        died = success  # terminar el episodio al alcanzar 90%
         return died, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
@@ -1370,6 +1442,9 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.movement_count_buf[env_ids] = 0
 
-        # Limpiar buffer de acumulación para los envs reseteados
+        # Limpiar buffer de acumulación y coverage tracking para los envs reseteados
         for env_idx in env_ids:
             self._cloud_buffers[env_idx] = np.empty((0, 3), dtype=np.float32)
+            self._covered_per_env[env_idx] = set()
+            self._prev_recall[env_idx] = 0.0
+            self._success_awarded[env_idx] = False
