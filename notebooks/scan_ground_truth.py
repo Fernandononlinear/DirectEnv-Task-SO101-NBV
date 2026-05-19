@@ -36,8 +36,8 @@ parser.add_argument("--out_cloud",  default="data/ground_truth_cloud.npy",
                     help="Nube densa para F1-Score (.npy), (M,3) float32")
 parser.add_argument("--resolution", type=float, default=0.05,
                     help="Resolución voxel grid para comparación de ocupación")
-parser.add_argument("--rho",        type=float, default=0.05,
-                    help="Umbral ρ para deduplicar la nube GT (=resolución LiDAR ~0.02m o voxel 0.05m)")
+parser.add_argument("--rho",        type=float, default=0.02,
+                    help="Umbral ρ para deduplicar la nube GT (resolución física LiDAR ~0.02m a 2m)")
 parser.add_argument("--n_theta",    type=int,   default=36,
                     help="Posiciones angulares uniformes (default 36 → cada 10°)")
 parser.add_argument("--n_z",        type=int,   default=10,
