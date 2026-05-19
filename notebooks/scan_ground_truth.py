@@ -128,8 +128,8 @@ def main():
 
         # Pasos de simulación para que el sensor actualice
         for _ in range(STEPS_PER):
-            env.sim.step()
-            inner.lidar.update(env.sim.get_physics_dt())
+            inner.sim.step()
+            inner.lidar.update(inner.sim.get_physics_dt())
 
         hits_w  = inner.lidar.data.ray_hits_w   # (1, N_rays, 3)
         hits_np = hits_w[0].cpu().numpy()
