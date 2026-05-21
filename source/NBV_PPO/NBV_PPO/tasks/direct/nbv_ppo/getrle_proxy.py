@@ -10,13 +10,13 @@ the Isaac Lab Kit Python 3.11 and this system Python 3.12 process.
 Binary protocol (big-endian):
   RX per batch:
     4B uint32  num_envs
-    num_envs × (303 × 4B float32):
+    num_envs × ((3 + NUM_CANDIDATES×3) × 4B float32):
         [origin_x, origin_y, origin_z,  ← 3 floats
-         c0x, c0y, c0z, ..., c99x, c99y, c99z]  ← 300 floats (100 candidates × 3)
+         c0x, c0y, c0z, ..., cNx, cNy, cNz]  ← NUM_CANDIDATES×3 floats
 
   TX per batch:
-    num_envs × (700 × 4B float32):
-        semantic histogram per candidate (100 × 7), flattened
+    num_envs × (NUM_CANDIDATES × NUM_CHANNELS × 4B float32):
+        semantic histogram per candidate, flattened
         channel order: [cls0_prob, cls1_prob, ..., cls5_prob, others_prob]
 
 Exits cleanly when stdin closes (EOF).
@@ -46,7 +46,7 @@ from rclpy.node import Node
 from geometry_msgs.msg import Point
 from semantic_octomap_interfaces.srv import GetRLE  # noqa: E402
 
-NUM_CANDIDATES  = 100
+NUM_CANDIDATES  = 360
 NUM_CHANNELS    = 7    # 6 semantic classes + others
 SERVICE_TIMEOUT = 0.3  # seconds per env (generous to absorb executor contention)
 WAIT_FOR_SERVICE_SEC = 30.0  # max time to wait for /semantic_octomap/query_rle
@@ -179,15 +179,16 @@ def main():
             break
         num_envs = struct.unpack('!I', hdr)[0]
 
+        n_floats = 3 + NUM_CANDIDATES * 3  # 1083 for 360 candidates
         try:
-            raw = _recv_exact(stdin, num_envs * 303 * 4)
+            raw = _recv_exact(stdin, num_envs * n_floats * 4)
         except EOFError:
             break
 
         data = np.frombuffer(raw, dtype='>f4').astype(np.float32)  # big-endian → native
-        data = data.reshape(num_envs, 303)
+        data = data.reshape(num_envs, n_floats)
 
-        out = node.query_batch(data)  # (num_envs, 700)
+        out = node.query_batch(data)  # (num_envs, NUM_CANDIDATES * NUM_CHANNELS)
 
         # Send result in big-endian to match recv protocol
         stdout.write(out.astype('>f4').tobytes())

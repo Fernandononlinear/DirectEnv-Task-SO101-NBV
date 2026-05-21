@@ -40,9 +40,9 @@ class NbvPpoEnv(DirectRLEnv):
     # LE format: [run_len, logodds_cls0..5, logodds_others] → 8 values
     NUM_SEMANTIC_CLASSES: int = 6   # PTv3: Soil(0), Stem(1), Leaf(2), Tassel(3), Corn(4), Pot(5)
     NUM_SEMANTIC_CHANNELS: int = 7  # NUM_SEMANTIC_CLASSES + others
-    NUM_CANDIDATES: int = 100       # action_space = nbv_n_positions
+    NUM_CANDIDATES: int = 360       # action_space = nbv_n_positions
 
-    # Observation: 100 candidates × 7 semantic channels = 700
+    # Observation: 360 candidates × 7 semantic channels = 2520
     SEMANTIC_OBS_DIM: int = NUM_CANDIDATES * NUM_SEMANTIC_CHANNELS
 
     # Target classes for semantic reward (PTv3 class IDs)
@@ -71,22 +71,42 @@ class NbvPpoEnv(DirectRLEnv):
 
         self._generate_cylinder_positions()
 
-        # ── Ground-truth coverage tracking ────────────────────────────────────
-        self._load_gt_voxels()
-        self._covered_per_env: list[set] = [set() for _ in range(self.num_envs)]
+        # ── Ground-truth coverage tracking (point cloud, estándar de literatura) ─
+        self._load_gt_cloud()
+        # Bool mask: qué puntos del GT cloud han sido cubiertos este episodio
+        self._gt_covered: list[np.ndarray] = [
+            np.zeros(self._gt_n, dtype=bool) for _ in range(self.num_envs)
+        ]
+        # Nube reconstruida acumulada (para precision)
+        self._rec_cloud: list[np.ndarray] = [
+            np.empty((0, 3), dtype=np.float32) for _ in range(self.num_envs)
+        ]
         self._prev_recall      = np.zeros(self.num_envs, dtype=np.float32)
         self._success_awarded  = np.zeros(self.num_envs, dtype=bool)
 
         # Per-env episode-level metric accumulators
-        self._ep_ig_sum   = np.zeros(self.num_envs, dtype=np.float32)  # cumulative Δrecall
+        self._ep_ig_sum   = np.zeros(self.num_envs, dtype=np.float32)  # cumulative Δcoverage
         self._ep_zero_ig  = np.zeros(self.num_envs, dtype=np.int32)    # steps with Δ≈0
         self._ep_steps    = np.zeros(self.num_envs, dtype=np.int32)    # steps this episode
-        self._views_to_80 = np.full(self.num_envs, -1, dtype=np.int32) # step when recall≥0.80
+        self._views_to_80 = np.full(self.num_envs, -1, dtype=np.int32) # step when coverage≥0.80
+        self._views_to_90 = np.full(self.num_envs, -1, dtype=np.int32) # step when coverage≥0.90
+
+        # Milestone tracking (bonus único por hito por episodio)
+        self._milestone_awarded: list[np.ndarray] = [
+            np.zeros(len(self.cfg.milestone_thresholds), dtype=bool)
+            for _ in range(self.num_envs)
+        ]
+
+        # Octree uncertainty tracking (from GetRLE channel 6 = "others")
+        self._last_obs_hist  = np.zeros((self.num_envs, self.NUM_CANDIDATES, self.NUM_SEMANTIC_CHANNELS),
+                                        dtype=np.float32)
+        self._prev_frontier  = np.zeros(self.num_envs, dtype=np.float32)
 
         # Ring buffers for episode-level metrics (logged as running mean)
         _buf = lambda: deque(maxlen=200)
         self._mbuf_coverage = _buf()  # coverage_at_termination
-        self._mbuf_views80  = _buf()  # views_to_80 (-1 → max_movements if not reached)
+        self._mbuf_views80  = _buf()  # views_to_80
+        self._mbuf_views90  = _buf()  # views_to_90
         self._mbuf_ep_steps = _buf()  # episode length in steps
 
         # Solución 2: tracking de la posición INTENCIONAL del lidar
@@ -124,6 +144,8 @@ class NbvPpoEnv(DirectRLEnv):
             from rosgraph_msgs.msg import Clock
 
             try:
+                import os as _os2
+                _os2.environ.setdefault("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
                 if not rclpy.ok():
                     rclpy.init()
             except Exception:
@@ -205,22 +227,24 @@ class NbvPpoEnv(DirectRLEnv):
                     stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.PIPE,
                     env=_proxy_env,
                 )
-                # Forward proxy stderr to console
+                # Forward proxy stderr to console; signal when "ready" appears
+                _getrle_ready = threading.Event()
                 def _pipe_stderr(proc):
                     for line in proc.stderr:
-                        print("[getrle-proxy]", line.decode(errors="replace").rstrip())
+                        msg = line.decode(errors="replace").rstrip()
+                        print("[getrle-proxy]", msg)
+                        if "ready" in msg:
+                            _getrle_ready.set()
                 threading.Thread(target=_pipe_stderr,
                                  args=(self._getrle_proc,), daemon=True).start()
-                # Wait for "ready" signal (up to 10 s)
-                import select as _sel, time as _time
-                _t0 = _time.time()
-                while _time.time() - _t0 < 10.0:
+                # Wait up to 45 s for proxy to signal ready.
+                # The proxy itself waits up to 30 s for /semantic_octomap/query_rle.
+                import time as _time
+                print("[ROS2] Esperando GetRLE proxy (semantic_octomap_node debe estar corriendo)...")
+                if not _getrle_ready.wait(timeout=45.0):
                     if self._getrle_proc.poll() is not None:
-                        raise RuntimeError("proxy exited early")
-                    _time.sleep(0.1)
-                    # break early once the proxy prints "ready" to stderr
-                    # (_pipe_stderr drains stderr asynchronously)
-                    break   # just give it 0.1 s head-start then continue
+                        raise RuntimeError("proxy exited before ready")
+                    print("[ROS2] GetRLE proxy: sin señal ready en 45s, continuando de todas formas")
                 self._getrle_available = True
                 print("[ROS2] GetRLE proxy subprocess iniciado OK")
             except Exception as e:
@@ -279,15 +303,32 @@ class NbvPpoEnv(DirectRLEnv):
 
     def _generate_cylinder_positions(self):
         n = self.cfg.nbv_n_positions
-        theta = np.random.uniform(0, 2 * np.pi, n)
-        z = np.random.uniform(0, self.cfg.nbv_cylinder_height, n)
-
         self._plant_offset = np.array([0.0, 3.5, 0.0], dtype=np.float32)
 
+        # Uniform grid on the cylinder: n_theta × n_z ≈ n.
+        # Fix n_z=10 to match GT scan height resolution; n_theta fills the rest.
+        n_z     = 10
+        n_theta = int(np.ceil(n / n_z))
+        thetas = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+        zs     = np.linspace(0.1, self.cfg.nbv_cylinder_height, n_z)
+
+        pairs = np.array([[t, z] for t in thetas for z in zs], dtype=np.float32)
+        # Trim or pad to exactly n candidates
+        if len(pairs) > n:
+            pairs = pairs[:n]
+        elif len(pairs) < n:
+            extra = pairs[np.random.choice(len(pairs), n - len(pairs), replace=True)]
+            pairs = np.vstack([pairs, extra])
+
+        theta_arr = pairs[:, 0]
+        z_arr     = pairs[:, 1]
+
         self.cylinder_positions = np.zeros((n, 3), dtype=np.float32)
-        self.cylinder_positions[:, 0] = self.cfg.nbv_cylinder_radius * np.cos(theta) + self._plant_offset[0]
-        self.cylinder_positions[:, 1] = self.cfg.nbv_cylinder_radius * np.sin(theta) + self._plant_offset[1]
-        self.cylinder_positions[:, 2] = z + self._plant_offset[2]
+        self.cylinder_positions[:, 0] = self.cfg.nbv_cylinder_radius * np.cos(theta_arr) + self._plant_offset[0]
+        self.cylinder_positions[:, 1] = self.cfg.nbv_cylinder_radius * np.sin(theta_arr) + self._plant_offset[1]
+        self.cylinder_positions[:, 2] = z_arr + self._plant_offset[2]
+
+        print(f"[NBV] Cylinder grid: {n_theta} angles × {n_z} heights = {len(pairs)} candidates")
 
         self.initial_position = np.array([
             self.cfg.nbv_cylinder_radius + self._plant_offset[0],
@@ -618,25 +659,27 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.debug_markers.visualize(translations=marker_positions, marker_indices=marker_indices)
 
-        # ── Acumular cobertura GT directamente desde hits LiDAR crudos ───────
-        # Usar los hits RAW (no el cloud buffer voxelizado) para evitar error
-        # de origen: _voxelize usa origin=0, pero el GT usa gt_origin distinto.
-        # Los centroides promediados caen en voxeles GT incorrectos (~13% pérdida).
-        # Acumulamos directamente en _covered_per_env con el mismo grid del GT.
-        if self._gt_size > 0:
+        # ── Acumular cobertura GT (point cloud, KDTree) ───────────────────────
+        # Para cada hit LiDAR válido: si hay un punto GT dentro de δ metros,
+        # ese punto GT queda marcado como cubierto. O(N log M) por paso.
+        if self._gt_n > 0:
             for env_idx in range(self.num_envs):
                 pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
                 valid = np.isfinite(pts).all(axis=1)
                 new_pts = pts[valid]
                 if len(new_pts) > 0:
-                    idx = np.floor(
-                        (new_pts - self._gt_origin) / self._gt_resolution
-                    ).astype(np.int32)
-                    covered = self._covered_per_env[env_idx]
-                    for row in idx:
-                        t = (int(row[0]), int(row[1]), int(row[2]))
-                        if t in self._gt_set:
-                            covered.add(t)
+                    # query_ball_point: para cada hit devuelve TODOS los GT points
+                    # dentro de δ. Equivalente exacto a la recall offline:
+                    #   recall = |{g ∈ GT : ∃h ∈ hits, ‖h-g‖ < δ}| / |GT|
+                    # query() solo marcaría el GT point más cercano → undercount ~3x.
+                    for idx_list in self._gt_tree.query_ball_point(
+                            new_pts, r=self.cfg.coverage_delta):
+                        if idx_list:
+                            self._gt_covered[env_idx][idx_list] = True
+                    # Acumular para precision (submuestrear si supera 5000 pts)
+                    buf = self._rec_cloud[env_idx]
+                    if len(buf) < 5000:
+                        self._rec_cloud[env_idx] = np.vstack([buf, new_pts])
 
         return {"policy": obs}
     
@@ -1091,11 +1134,11 @@ class NbvPpoEnv(DirectRLEnv):
         Query the GetRLE proxy subprocess for all envs in a single batch.
 
         Protocol (big-endian binary, see getrle_proxy.py):
-          Send: uint32 num_envs + num_envs × 303 float32
-                (origin[3] + candidates[300])
-          Recv: num_envs × 700 float32 semantic histograms
+          Send: uint32 num_envs + num_envs × 1083 float32
+                (origin[3] + candidates[1080])
+          Recv: num_envs × 2520 float32 semantic histograms
 
-        Returns (num_envs, 700) tensor; also updates _semantic_reward_buf.
+        Returns (num_envs, 2520) tensor; also updates _semantic_reward_buf.
         """
         import struct, numpy as _np
 
@@ -1105,12 +1148,13 @@ class NbvPpoEnv(DirectRLEnv):
             self._semantic_reward_buf = torch.zeros(self.num_envs, device=self.device)
             return zeros
 
-        # Build batch payload: num_envs × 303 float32 (big-endian)
-        batch = _np.zeros((self.num_envs, 303), dtype='>f4')
+        # Build batch payload: num_envs × (3 + NUM_CANDIDATES×3) float32 (big-endian)
+        n_floats = 3 + self.NUM_CANDIDATES * 3
+        batch = _np.zeros((self.num_envs, n_floats), dtype='>f4')
         for e in range(self.num_envs):
             origin_w   = self.scene.env_origins[e].cpu().numpy().astype(np.float32)
             lidar_pos  = self.lidar.data.pos_w[e].cpu().numpy().astype(np.float32)
-            candidates = (self.cylinder_positions + origin_w).astype(np.float32)  # (100,3)
+            candidates = (self.cylinder_positions + origin_w).astype(np.float32)
             batch[e, :3]  = lidar_pos
             batch[e, 3:]  = candidates.flatten()
 
@@ -1120,8 +1164,8 @@ class NbvPpoEnv(DirectRLEnv):
         if not getattr(self, "_proxy_send_logged", False):
             print(
                 f"[GetRLE→proxy] num_envs={self.num_envs} "
-                f"batch.shape={batch.shape} (expect {self.num_envs} × 303) "
-                f"payload_bytes={len(payload)} (expect {4 + self.num_envs*303*4}) "
+                f"batch.shape={batch.shape} (expect {self.num_envs} × {n_floats}) "
+                f"payload_bytes={len(payload)} "
                 f"env0 origin={batch[0, :3].tolist()} "
                 f"env0 first_cand={batch[0, 3:6].tolist()} "
                 f"cylinder_positions.shape={self.cylinder_positions.shape}"
@@ -1164,6 +1208,8 @@ class NbvPpoEnv(DirectRLEnv):
             reward_buf[e] = sem
 
         self._semantic_reward_buf = reward_buf
+        # Guardar histograma para métricas de octree (frontier_ratio, etc.)
+        self._last_obs_hist[:] = hist_np
         obs_np = hist_np.reshape(self.num_envs, self.SEMANTIC_OBS_DIM)
         obs_tensor = torch.from_numpy(obs_np).to(self.device)
 
@@ -1322,36 +1368,44 @@ class NbvPpoEnv(DirectRLEnv):
 
     # ─────────────────────────────────────────────────────────────────────── #
 
-    def _load_gt_voxels(self):
-        """Carga el voxel grid GT y construye el set de índices para comparación O(1)."""
-        gt_path = self.cfg.gt_path
+    def _load_gt_cloud(self):
+        """Carga el GT point cloud y construye KDTree para cobertura O(N log M)."""
+        from scipy.spatial import KDTree
+        gt_path = self.cfg.gt_cloud_path
         if not os.path.exists(gt_path):
-            print(f"[GT] ADVERTENCIA: no se encontró {gt_path}. Recall = 0 siempre.")
-            self._gt_set        = set()
-            self._gt_origin     = np.zeros(3, dtype=np.float32)
-            self._gt_resolution = 0.05
-            self._gt_size       = 1
+            print(f"[GT] ADVERTENCIA: no se encontró {gt_path}. Coverage = 0 siempre.")
+            self._gt_cloud = np.zeros((1, 3), dtype=np.float32)
+            self._gt_tree  = KDTree(self._gt_cloud)
+            self._gt_n     = 0
             return
-        gt = np.load(gt_path)
-        self._gt_set        = set(map(tuple, gt['voxels'].tolist()))
-        self._gt_origin     = gt['origin'].astype(np.float32)
-        self._gt_resolution = float(gt['resolution'])
-        self._gt_size       = len(self._gt_set)
-        print(f"[GT] Cargado: {self._gt_size} voxels @ {self._gt_resolution}m desde {gt_path}")
+        self._gt_cloud = np.load(gt_path).astype(np.float32)
+        self._gt_tree  = KDTree(self._gt_cloud)
+        self._gt_n     = len(self._gt_cloud)
+        print(f"[GT] Cloud cargado: {self._gt_n} pts @ δ={self.cfg.coverage_delta}m desde {gt_path}")
 
     def _update_coverage(self, env_idx: int) -> float:
-        """Devuelve el recall actual (fracción de GT cubierta).
-        La acumulación ocurre en _get_observations directamente desde hits crudos.
-        """
-        if self._gt_size == 0:
+        """Coverage = fracción de puntos GT dentro de δ de algún hit acumulado."""
+        if self._gt_n == 0:
             return 0.0
-        return len(self._covered_per_env[env_idx]) / self._gt_size
+        return float(self._gt_covered[env_idx].sum()) / self._gt_n
+
+    def _compute_precision(self, env_idx: int) -> float:
+        """Precision = fracción de puntos reconstruidos dentro de δ del GT."""
+        rec = self._rec_cloud[env_idx]
+        if len(rec) == 0:
+            return 0.0
+        if len(rec) > 2000:
+            rec = rec[np.random.choice(len(rec), 2000, replace=False)]
+        dists = self._gt_tree.query(rec)[0]
+        return float((dists < self.cfg.coverage_delta).mean())
 
     def _get_rewards(self) -> torch.Tensor:
         rewards = torch.full((self.num_envs,), self.cfg.rew_scale_alive,
                              device=self.device)
         ig_step       = np.zeros(self.num_envs, dtype=np.float32)
         redundant_step = np.zeros(self.num_envs, dtype=np.float32)
+
+        frontier_arr = np.zeros(self.num_envs, dtype=np.float32)
 
         for env_idx in range(self.num_envs):
             recall = self._update_coverage(env_idx)
@@ -1360,6 +1414,14 @@ class NbvPpoEnv(DirectRLEnv):
 
             rewards[env_idx] += delta * self.cfg.rew_scale_coverage
 
+            # Octree frontier reward: canal 6 = "others" (incertidumbre)
+            frontier = float(self._last_obs_hist[env_idx, :, 6].mean())
+            delta_frontier = float(frontier - self._prev_frontier[env_idx])
+            self._prev_frontier[env_idx] = frontier
+            # Reducir incertidumbre (delta_frontier < 0) → reward positivo
+            rewards[env_idx] += (-delta_frontier) * self.cfg.rew_scale_frontier
+            frontier_arr[env_idx] = frontier
+
             # Per-episode accumulators
             self._ep_steps[env_idx]  += 1
             self._ep_ig_sum[env_idx] += delta
@@ -1367,11 +1429,19 @@ class NbvPpoEnv(DirectRLEnv):
             self._ep_zero_ig[env_idx] += int(is_redundant)
             if recall >= 0.80 and self._views_to_80[env_idx] < 0:
                 self._views_to_80[env_idx] = int(self.movement_count_buf[env_idx].item())
+            if recall >= 0.90 and self._views_to_90[env_idx] < 0:
+                self._views_to_90[env_idx] = int(self.movement_count_buf[env_idx].item())
 
             ig_step[env_idx]        = delta
             redundant_step[env_idx] = is_redundant
 
-            # Success bonus (once per episode)
+            # Milestone bonuses (once per milestone per episode)
+            for m_idx, m_thresh in enumerate(self.cfg.milestone_thresholds):
+                if recall >= m_thresh and not self._milestone_awarded[env_idx][m_idx]:
+                    self._milestone_awarded[env_idx][m_idx] = True
+                    rewards[env_idx] += self.cfg.rew_scale_milestone
+
+            # Success bonus (once per episode, at f1_success_threshold=0.97)
             if recall >= self.cfg.f1_success_threshold and not self._success_awarded[env_idx]:
                 self._success_awarded[env_idx] = True
                 remaining_frac = 1.0 - (
@@ -1381,7 +1451,7 @@ class NbvPpoEnv(DirectRLEnv):
                     self.cfg.rew_scale_success
                     + self.cfg.rew_scale_efficiency * remaining_frac
                 )
-                print(f"[GT] env={env_idx} ✓ recall={recall:.3f} "
+                print(f"[GT] env={env_idx} ✓ coverage={recall:.3f} "
                       f"steps={self.movement_count_buf[env_idx].item()}"
                       f"/{self.cfg.max_movements}  "
                       f"bonus={self.cfg.rew_scale_success + self.cfg.rew_scale_efficiency * remaining_frac:.2f}")
@@ -1392,18 +1462,18 @@ class NbvPpoEnv(DirectRLEnv):
                 rewards[env_idx] += self.cfg.rew_scale_timeout
 
         # ── Log to tensorboard via extras["log"] ──────────────────────────────
-        # skrl_ppo_cfg.yaml sets environment_info: log → trainer reads infos["log"].
-        # Values must be scalar torch.Tensor; logged as "Info / <key>".
         def _t(v):
             return torch.tensor(v, dtype=torch.float32, device=self.device)
 
         log = self.extras.setdefault("log", {})
+        log["metrics/coverage_mean"]   = _t(float(np.mean(self._prev_recall)))
         log["metrics/ig_per_step"]     = _t(float(np.mean(ig_step)))
         log["metrics/redundant_ratio"] = _t(float(np.mean(redundant_step)))
-        log["metrics/recall_mean"]     = _t(float(np.mean(self._prev_recall)))
+        log["metrics/frontier_ratio"]  = _t(float(np.mean(frontier_arr)))
         if self._mbuf_coverage:
             log["episode/coverage_at_termination"] = _t(float(np.mean(self._mbuf_coverage)))
             log["episode/views_to_80"]             = _t(float(np.mean(self._mbuf_views80)))
+            log["episode/views_to_90"]             = _t(float(np.mean(self._mbuf_views90)))
             log["episode/steps"]                   = _t(float(np.mean(self._mbuf_ep_steps)))
 
         return rewards
@@ -1420,6 +1490,8 @@ class NbvPpoEnv(DirectRLEnv):
                 self._mbuf_coverage.append(float(self._prev_recall[env_idx]))
                 v80 = self._views_to_80[env_idx]
                 self._mbuf_views80.append(float(v80 if v80 >= 0 else self.cfg.max_movements))
+                v90 = self._views_to_90[env_idx]
+                self._mbuf_views90.append(float(v90 if v90 >= 0 else self.cfg.max_movements))
                 self._mbuf_ep_steps.append(float(steps))
 
         died = success
@@ -1491,11 +1563,16 @@ class NbvPpoEnv(DirectRLEnv):
 
         # Limpiar buffer de acumulación y todos los contadores por episodio
         for env_idx in env_ids:
-            self._cloud_buffers[env_idx]   = np.empty((0, 3), dtype=np.float32)
-            self._covered_per_env[env_idx] = set()
-            self._prev_recall[env_idx]     = 0.0
+            self._cloud_buffers[env_idx]  = np.empty((0, 3), dtype=np.float32)
+            self._gt_covered[env_idx]     = np.zeros(self._gt_n, dtype=bool)
+            self._rec_cloud[env_idx]      = np.empty((0, 3), dtype=np.float32)
+            self._prev_recall[env_idx]    = 0.0
             self._success_awarded[env_idx] = False
-            self._ep_ig_sum[env_idx]       = 0.0
-            self._ep_zero_ig[env_idx]      = 0
-            self._ep_steps[env_idx]        = 0
-            self._views_to_80[env_idx]     = -1
+            self._ep_ig_sum[env_idx]      = 0.0
+            self._ep_zero_ig[env_idx]     = 0
+            self._ep_steps[env_idx]       = 0
+            self._views_to_80[env_idx]    = -1
+            self._views_to_90[env_idx]    = -1
+            self._prev_frontier[env_idx]  = 0.0
+            self._milestone_awarded[env_idx] = np.zeros(
+                len(self.cfg.milestone_thresholds), dtype=bool)

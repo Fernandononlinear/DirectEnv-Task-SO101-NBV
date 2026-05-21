@@ -41,7 +41,7 @@ MultiMeshRayCasterSensor = MultiMeshRayCasterCfg(
     mesh_prim_paths=[
         "/World/envs/env_.*/Maiz",
     ],
-    update_period=0.02,
+    update_period=0.0,
     max_distance=10.0,
     pattern_cfg=LidarPatternCfg(
         channels=70,
@@ -90,9 +90,9 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     PARENT_PRIM_PATH = "/World"
 
     # spaces
-    action_space = 100
-    # 100 candidates × 7 semantic channels (6 PTv3 classes + others)
-    observation_space = 700
+    action_space = 360
+    # 360 candidates × 7 semantic channels (6 PTv3 classes + others)
+    observation_space = 2520
     state_space = 0
 
     # semantic octree obs dims (must match NbvPpoEnv constants)
@@ -118,17 +118,23 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     # NBV cylinder parameters
     nbv_cylinder_radius = 2.0
     nbv_cylinder_height = 2.5
-    nbv_n_positions = 100
+    nbv_n_positions = 360   # 36 ángulos × 10 alturas = misma resolución que el GT scan
 
-    # Ground-truth coverage
-    gt_path = "/home/fondecyt/NBV/NBV_PPO/data/ground_truth.npz"
-    f1_success_threshold = 0.90   # episodio exitoso al alcanzar 90% recall
+    # Ground-truth coverage — point cloud based (estándar de literatura NBV)
+    gt_cloud_path        = "/home/fondecyt/NBV/NBV_PPO/data/ground_truth_cloud.npy"
+    coverage_delta       = 0.02   # umbral δ en metros (coincide con ρ del GT deduplicado)
+    f1_success_threshold = 0.97   # episodio exitoso al alcanzar 97% coverage
+
+    # Milestones intermedios (bonus único por episodio, guían hacia 97%)
+    milestone_thresholds = [0.80, 0.85, 0.90, 0.95]
+    rew_scale_milestone  = 2.0    # bonus por cada hito alcanzado
 
     # reward scales
     rew_scale_alive      = -0.05  # penalidad por paso (incentiva eficiencia)
-    rew_scale_coverage   =  2.0   # por cada 1% de recall nuevo (Δrecall × scale)
-    rew_scale_success    = 10.0   # bonus al alcanzar f1_success_threshold
-    rew_scale_efficiency =  5.0   # bonus adicional escalado por pasos restantes
+    rew_scale_coverage   =  3.0   # Δcoverage × scale (señal principal)
+    rew_scale_frontier   =  0.5   # bonus por reducir incertidumbre del octree
+    rew_scale_success    = 10.0   # bonus al alcanzar f1_success_threshold (0.97)
+    rew_scale_efficiency =  8.0   # bonus escalado por pasos restantes (incentiva velocidad)
     rew_scale_timeout    = -2.0   # penalidad si agota max_movements sin éxito
     # legacy (mantenidos para no romper código existente)
     rew_scale_points  = 0.0
