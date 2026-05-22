@@ -670,25 +670,24 @@ class NbvPpoEnv(DirectRLEnv):
         # GT cloud está en el frame de env 0. Para envs 1-N, los hits están
         # desplazados por env_origins[i]. Restamos ese desplazamiento para
         # llevar los hits al mismo frame que el GT antes de comparar.
-        gt_origin = self.scene.env_origins[0].cpu().numpy()
+        # GT cloud está en frame local (env_origin=[0,0,0] al generarse).
+        # Para comparar, convertir hits de world → local restando env_origin[i].
         if self._gt_n > 0:
             for env_idx in range(self.num_envs):
                 pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
                 valid = np.isfinite(pts).all(axis=1)
                 new_pts = pts[valid]
                 if len(new_pts) > 0:
-                    # Normalizar al frame del GT (env 0)
                     env_origin = self.scene.env_origins[env_idx].cpu().numpy()
-                    new_pts_gt = new_pts - env_origin + gt_origin
+                    new_pts_local = (new_pts - env_origin).astype(np.float32)
 
                     for idx_list in self._gt_tree.query_ball_point(
-                            new_pts_gt, r=self.cfg.coverage_delta):
+                            new_pts_local, r=self.cfg.coverage_delta):
                         if idx_list:
                             self._gt_covered[env_idx][idx_list] = True
-                    # Acumular para precision en frame GT
                     buf = self._rec_cloud[env_idx]
                     if len(buf) < 5000:
-                        self._rec_cloud[env_idx] = np.vstack([buf, new_pts_gt])
+                        self._rec_cloud[env_idx] = np.vstack([buf, new_pts_local])
 
         return {"policy": obs}
     
