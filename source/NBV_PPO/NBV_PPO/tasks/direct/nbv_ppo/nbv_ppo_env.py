@@ -383,7 +383,7 @@ class NbvPpoEnv(DirectRLEnv):
     def _publish_lidar_tf(self, stamp=None):
         from geometry_msgs.msg import TransformStamped
         origin = self.scene.env_origins[0].cpu().numpy()
-        pos = self.cylinder_positions[self._current_position_idx]
+        pos = self.cylinder_positions[self._current_position_idx[0]]
         world_pos = pos + origin
         direction = -pos
         random_offset = np.random.uniform(-0.05, 0.05, size=3)
@@ -1112,7 +1112,7 @@ class NbvPpoEnv(DirectRLEnv):
         
         # Marcador para la posición actual del lidar
         if hasattr(self, '_current_position_idx'):
-            current_pos = self.cylinder_positions[self._current_position_idx] + origin
+            current_pos = self.cylinder_positions[self._current_position_idx[0]] + origin
             marker = Marker()
             marker.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
             marker.header.frame_id = 'world'
