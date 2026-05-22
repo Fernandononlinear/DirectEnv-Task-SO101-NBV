@@ -48,8 +48,11 @@ from semantic_octomap_interfaces.srv import GetRLE  # noqa: E402
 
 NUM_CANDIDATES  = 360
 NUM_CHANNELS    = 7    # 6 semantic classes + others
-SERVICE_TIMEOUT = 0.3  # seconds per env (generous to absorb executor contention)
-WAIT_FOR_SERVICE_SEC = 30.0  # max time to wait for /semantic_octomap/query_rle
+SERVICE_TIMEOUT = 0.5  # seconds per env
+WAIT_FOR_SERVICE_SEC = 30.0  # max time to wait for each /semantic_octomap_i/query_rle
+
+# Number of independent octree instances — passed as sys.argv[1] at launch
+NUM_ENVS_RUNTIME = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 
 
 def _rle_list_to_histograms(rle_entries, num_envs: int) -> np.ndarray:
@@ -86,39 +89,44 @@ def _rle_list_to_histograms(rle_entries, num_envs: int) -> np.ndarray:
 class GetRLEProxy(Node):
     def __init__(self):
         super().__init__('getrle_proxy')
-        self._client = self.create_client(GetRLE, '/semantic_octomap/query_rle')
 
-        # Block until the service is available so the very first batch is not
-        # silently lost. We log once a second so the parent process can see
-        # what we are waiting on.
-        waited = 0.0
-        while not self._client.wait_for_service(timeout_sec=1.0):
-            waited += 1.0
-            sys.stderr.write(
-                f"[getrle-proxy] waiting for /semantic_octomap/query_rle "
-                f"({waited:.0f}s)\n"
-            )
-            sys.stderr.flush()
-            if waited >= WAIT_FOR_SERVICE_SEC:
+        # One client per env → one independent octree per env
+        self._clients = [
+            self.create_client(GetRLE, f'/semantic_octomap_{i}/query_rle')
+            for i in range(NUM_ENVS_RUNTIME)
+        ]
+
+        # Wait for ALL services to be available
+        for i, client in enumerate(self._clients):
+            waited = 0.0
+            while not client.wait_for_service(timeout_sec=1.0):
+                waited += 1.0
                 sys.stderr.write(
-                    "[getrle-proxy] service not available after "
-                    f"{WAIT_FOR_SERVICE_SEC:.0f}s — proceeding anyway\n"
+                    f"[getrle-proxy] waiting for /semantic_octomap_{i}/query_rle "
+                    f"({waited:.0f}s)\n"
                 )
                 sys.stderr.flush()
-                break
+                if waited >= WAIT_FOR_SERVICE_SEC:
+                    sys.stderr.write(
+                        f"[getrle-proxy] /semantic_octomap_{i}/query_rle not available "
+                        f"after {WAIT_FOR_SERVICE_SEC:.0f}s — proceeding anyway\n"
+                    )
+                    sys.stderr.flush()
+                    break
 
     def query_batch(self, data: np.ndarray) -> np.ndarray:
         """
-        data: (num_envs, 303) float32 — per env: 3 origin + 300 candidates flat.
+        data: (num_envs, n_floats) float32 — per env: 3 origin + NUM_CANDIDATES×3 flat.
 
-        Sequential one-call-per-env. We tried firing all futures in parallel
-        but the C++ side runs a SingleThreadedExecutor + mutex around the
-        octree, so the server processes them serially anyway, and the async
-        overhead makes total wall-time worse (~250 ms vs ~100 ms sequential).
+        Each env queries its own independent octree node (semantic_octomap_i).
+        All N futures are fired in parallel before waiting, so total latency ≈
+        single-env latency (N nodes process in parallel with no shared mutex).
         """
         num_envs = data.shape[0]
         out = np.zeros((num_envs, NUM_CANDIDATES * NUM_CHANNELS), dtype=np.float32)
 
+        # Build all requests
+        reqs = []
         for e in range(num_envs):
             req = GetRLE.Request()
             req.origin = Point(x=float(data[e, 0]),
@@ -129,23 +137,29 @@ class GetRLEProxy(Node):
                 Point(x=float(c[0]), y=float(c[1]), z=float(c[2]))
                 for c in cands
             ]
+            reqs.append(req)
 
-            future = self._client.call_async(req)
-            deadline = time.monotonic() + SERVICE_TIMEOUT
-            while not future.done() and time.monotonic() < deadline:
-                rclpy.spin_once(self, timeout_sec=0.01)
+        # Fire all futures in parallel (one per independent octree node)
+        futures = [
+            self._clients[e % len(self._clients)].call_async(reqs[e])
+            for e in range(num_envs)
+        ]
 
+        # Collect results with shared deadline
+        deadline = time.monotonic() + SERVICE_TIMEOUT
+        while any(not f.done() for f in futures) and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.01)
+
+        for e, future in enumerate(futures):
             if future.done() and future.result() is not None:
                 hist = _rle_list_to_histograms(
                     future.result().rle_list, num_envs=1
-                )  # (1, 100, 7)
+                )  # (1, NUM_CANDIDATES, NUM_CHANNELS)
                 out[e] = hist[0].flatten()
             else:
-                # Cancel + remove from pending so the client state stays clean
-                # across batches (otherwise leaks cause future calls to hang).
                 future.cancel()
                 try:
-                    self._client.remove_pending_request(future)
+                    self._clients[e % len(self._clients)].remove_pending_request(future)
                 except Exception:
                     pass
 

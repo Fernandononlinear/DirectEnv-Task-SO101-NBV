@@ -166,11 +166,18 @@ class NbvPpoEnv(DirectRLEnv):
             self._pc_fixed_pub = self._ros_node.create_publisher(PointCloud2, '/nbv/plant_pointcloud_fixed', qos_sensor)
             self._cam_img_pub   = self._ros_node.create_publisher(Image, '/nbv/camera/image_raw', qos_sensor)
             self._cam_debug_pub = self._ros_node.create_publisher(Image, '/nbv/camera/debug',     qos_sensor)
-            self._semantic_pub  = self._ros_node.create_publisher(PointCloud2, '/nbv/semantic_pointcloud', qos_sensor)
+            # Per-env semantic publishers: /nbv/semantic_pointcloud_0, _1, ...
+            self._semantic_pubs = [
+                self._ros_node.create_publisher(
+                    PointCloud2, f'/nbv/semantic_pointcloud_{e}', qos_sensor)
+                for e in range(self.num_envs)
+            ]
+            # Alias for env 0 used by legacy RViz config
+            self._semantic_pub = self._semantic_pubs[0]
             print("[ROS2] Publisher para /clock creado")
             print("[ROS2] Publisher para /nbv/pose_lidar creado")
             print("[ROS2] Publisher para /nbv/plant_pointcloud creado")
-            print("[ROS2] Publisher para /nbv/semantic_pointcloud creado")
+            print(f"[ROS2] Publishers para /nbv/semantic_pointcloud_0..{self.num_envs-1} creados")
             print("[ROS2] Publisher para /nbv/camera/image_raw creado")
 
             self._tf_broadcaster = TransformBroadcaster(self._ros_node)
@@ -223,7 +230,7 @@ class NbvPpoEnv(DirectRLEnv):
                     ),
                 }
                 self._getrle_proc = _sp.Popen(
-                    ["/usr/bin/python3", _proxy_script],
+                    ["/usr/bin/python3", _proxy_script, str(self.num_envs)],
                     stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.PIPE,
                     env=_proxy_env,
                 )
@@ -336,7 +343,7 @@ class NbvPpoEnv(DirectRLEnv):
             self.cfg.nbv_cylinder_height / 2.0 + self._plant_offset[2]
         ], dtype=np.float32)
 
-        self._current_position_idx = 0
+        self._current_position_idx = np.zeros(self.num_envs, dtype=int)
 
     def _compute_look_at_quat(self, direction):
         direction = direction / (np.linalg.norm(direction) + 1e-8)
@@ -576,7 +583,7 @@ class NbvPpoEnv(DirectRLEnv):
             self._intended_lidar_pos_w[env_idx] = world_pos
             self._intended_lidar_quat_w[env_idx] = quat
 
-            self._current_position_idx = pos_idx
+            self._current_position_idx[env_idx] = pos_idx
 
     def _get_observations(self) -> dict:
         hits_w = self.lidar.data.ray_hits_w
@@ -1248,63 +1255,52 @@ class NbvPpoEnv(DirectRLEnv):
 
     def _accumulate_and_segment(self, hits_w: torch.Tensor, stamp=None) -> None:
         """
-        Acumula los hits LiDAR del env 0 en un buffer de voxeles, ejecuta el
-        modelo 4c-xyz-nbv-w2 sobre la nube acumulada y publica el resultado en
-        /nbv/semantic_pointcloud para que el octree semántico se actualice.
-
-        Sólo procesa env 0 (mismo comportamiento que el resto de publishers).
+        Para cada env: acumula hits LiDAR en buffer voxelizado, ejecuta PTv3
+        y publica en /nbv/semantic_pointcloud_{env_idx} → cada octree se
+        actualiza con datos de su propio env.
         """
-        # ── extraer puntos válidos del env 0 ──────────────────────────────
-        pts   = hits_w[0].cpu().numpy().astype(np.float32)
-        valid = np.isfinite(pts).all(axis=1)
-        new_pts = pts[valid]
-        if len(new_pts) == 0:
-            return
-
-        # ── acumular en buffer de voxeles ─────────────────────────────────
-        buf = self._cloud_buffers[0]
-        if len(buf) == 0:
-            merged = new_pts
-        else:
-            merged = np.vstack([buf, new_pts])
-        self._cloud_buffers[0] = self._voxelize(merged, grid=0.01)
-        buf = self._cloud_buffers[0]
-
-        N = len(buf)
-        if N < 50 or not self._seg_available or self._seg_proc is None:
-            return
-
-        # ── enviar al proxy de segmentación (big-endian stdin/stdout) ─────
         import struct as _struct
-        payload = _struct.pack('!I', N) + buf.astype('>f4').tobytes()
-        try:
-            with self._seg_lock:
-                self._seg_proc.stdin.write(payload)
-                self._seg_proc.stdin.flush()
-                expected = N * 4
-                raw = b''
-                while len(raw) < expected:
-                    chunk = self._seg_proc.stdout.read(expected - len(raw))
-                    if not chunk:
-                        raise EOFError('seg proxy stdout cerrado')
-                    raw += chunk
-            labels_4 = np.frombuffer(raw, dtype='>i4').astype(np.int32)
-        except Exception as e:
-            print(f"[SEG] Error comunicación proxy: {e}")
-            self._seg_available = False
-            return
+        for env_idx in range(self.num_envs):
+            pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
+            valid = np.isfinite(pts).all(axis=1)
+            new_pts = pts[valid]
+            if len(new_pts) == 0:
+                continue
 
-        self._publish_semantic_cloud(buf, labels_4, stamp)
+            buf = self._cloud_buffers[env_idx]
+            merged = np.vstack([buf, new_pts]) if len(buf) > 0 else new_pts
+            self._cloud_buffers[env_idx] = self._voxelize(merged, grid=0.01)
+            buf = self._cloud_buffers[env_idx]
 
-        if self.common_step_counter % 50 == 0:
-            total = len(labels_4)
-            class_names = ['Stem', 'Leaf', 'Tassel', 'Corn']
-            dist = {nm: int((labels_4 == i).sum()) for i, nm in enumerate(class_names)
-                    if (labels_4 == i).any()}
-            print(f"[SEG acc] step={self.common_step_counter} N_acc={total} dist={dist}")
+            N = len(buf)
+            if N < 50 or not self._seg_available or self._seg_proc is None:
+                continue
+
+            payload = _struct.pack('!I', N) + buf.astype('>f4').tobytes()
+            try:
+                with self._seg_lock:
+                    self._seg_proc.stdin.write(payload)
+                    self._seg_proc.stdin.flush()
+                    expected = N * 4
+                    raw = b''
+                    while len(raw) < expected:
+                        chunk = self._seg_proc.stdout.read(expected - len(raw))
+                        if not chunk:
+                            raise EOFError('seg proxy stdout cerrado')
+                        raw += chunk
+                labels_4 = np.frombuffer(raw, dtype='>i4').astype(np.int32)
+            except Exception as e:
+                print(f"[SEG] Error comunicación proxy env={env_idx}: {e}")
+                self._seg_available = False
+                return
+
+            self._publish_semantic_cloud(buf, labels_4, stamp, env_idx=env_idx)
+
+        if self.common_step_counter % 50 == 0 and self._seg_available:
+            print(f"[SEG acc] step={self.common_step_counter} envs={self.num_envs}")
 
     def _publish_semantic_cloud(self, coord: np.ndarray, labels_4cls: np.ndarray,
-                                stamp=None) -> None:
+                                stamp=None, env_idx: int = 0) -> None:
         """
         Publica la nube acumulada segmentada en /nbv/semantic_pointcloud.
 
@@ -1364,7 +1360,7 @@ class NbvPpoEnv(DirectRLEnv):
         msg.point_step = 20
         msg.row_step   = 20 * N
         msg.data       = arr.tobytes()
-        self._semantic_pub.publish(msg)
+        self._semantic_pubs[env_idx].publish(msg)
 
     # ─────────────────────────────────────────────────────────────────────── #
 

@@ -110,10 +110,9 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     camera_cfg: CameraCfg = CameraRGBSensor
 
     # scene
-    # num_envs=1: el octree semántico es único (construido solo desde env 0).
-    # Con multi-env, envs 1-N ven el octree de env 0 → obs incoherente con su acción.
-    # Para multi-env correcto se necesitarían N octrees independientes.
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=1, env_spacing=4.0, replicate_physics=True)
+    # Cada env tiene su propio octree semántico (semantic_octomap_i) y su propio
+    # tópico /nbv/semantic_pointcloud_i → obs coherentes con las acciones de cada env.
+    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4, env_spacing=8.0, replicate_physics=True)
 
     # NBV cylinder parameters
     nbv_cylinder_radius = 2.0
