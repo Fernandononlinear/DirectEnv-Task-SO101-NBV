@@ -667,26 +667,28 @@ class NbvPpoEnv(DirectRLEnv):
         self.debug_markers.visualize(translations=marker_positions, marker_indices=marker_indices)
 
         # ── Acumular cobertura GT (point cloud, KDTree) ───────────────────────
-        # Para cada hit LiDAR válido: si hay un punto GT dentro de δ metros,
-        # ese punto GT queda marcado como cubierto. O(N log M) por paso.
+        # GT cloud está en el frame de env 0. Para envs 1-N, los hits están
+        # desplazados por env_origins[i]. Restamos ese desplazamiento para
+        # llevar los hits al mismo frame que el GT antes de comparar.
+        gt_origin = self.scene.env_origins[0].cpu().numpy()
         if self._gt_n > 0:
             for env_idx in range(self.num_envs):
                 pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
                 valid = np.isfinite(pts).all(axis=1)
                 new_pts = pts[valid]
                 if len(new_pts) > 0:
-                    # query_ball_point: para cada hit devuelve TODOS los GT points
-                    # dentro de δ. Equivalente exacto a la recall offline:
-                    #   recall = |{g ∈ GT : ∃h ∈ hits, ‖h-g‖ < δ}| / |GT|
-                    # query() solo marcaría el GT point más cercano → undercount ~3x.
+                    # Normalizar al frame del GT (env 0)
+                    env_origin = self.scene.env_origins[env_idx].cpu().numpy()
+                    new_pts_gt = new_pts - env_origin + gt_origin
+
                     for idx_list in self._gt_tree.query_ball_point(
-                            new_pts, r=self.cfg.coverage_delta):
+                            new_pts_gt, r=self.cfg.coverage_delta):
                         if idx_list:
                             self._gt_covered[env_idx][idx_list] = True
-                    # Acumular para precision (submuestrear si supera 5000 pts)
+                    # Acumular para precision en frame GT
                     buf = self._rec_cloud[env_idx]
                     if len(buf) < 5000:
-                        self._rec_cloud[env_idx] = np.vstack([buf, new_pts])
+                        self._rec_cloud[env_idx] = np.vstack([buf, new_pts_gt])
 
         return {"policy": obs}
     
