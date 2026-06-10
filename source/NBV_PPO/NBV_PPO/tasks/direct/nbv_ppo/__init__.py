@@ -21,3 +21,23 @@ gym.register(
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
     },
 )
+
+gym.register(
+    id="Template-Nbv-Ddpg-Direct-v0",
+    entry_point=f"{__name__}.nbv_ppo_env:NbvPpoEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.nbv_ppo_env_cfg:NbvPpoEnvCfg",
+        "skrl_ddpg_cfg_entry_point": f"{agents.__name__}:skrl_ddpg_cfg.yaml",
+    },
+)
+
+gym.register(
+    id="Template-Nbv-Ddqn-Direct-v0",
+    entry_point=f"{__name__}.nbv_ppo_env:NbvPpoEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.nbv_ppo_env_cfg:NbvDdqnEnvCfg",
+        "skrl_ddqn_cfg_entry_point": f"{agents.__name__}:skrl_ddqn_cfg.yaml",
+    },
+)

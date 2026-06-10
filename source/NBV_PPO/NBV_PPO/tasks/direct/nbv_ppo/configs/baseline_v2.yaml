@@ -1,0 +1,103 @@
+# Configuración baseline v2 — vigente 2026-05-24 a 2026-06-05
+# Resultados de TensorBoard en:
+#   logs/skrl/nbv_ppo_direct_v2_h12/    (PPO)  → mejor episodio: 98% en 25 pasos
+#   logs/skrl/nbv_ddpg_direct_v2_h12/   (DDPG) → plateau ~80%, NaN losses
+#   logs/skrl/nbv_ddqn_direct_v2_h12/   (DDQN) → plateau ~76%, stuck pos_idx=0
+#
+# Cambios respecto a v1:
+#   1. Cilindro extendido a 3.5m de altura (supera ápice del maíz ~2.6m)
+#   2. 12 alturas en vez de 10 → 432 candidatos totales (36×12)
+#   3. observation_space: 3024 = 432×7 (antes 2520 = 360×7)
+#   4. action_space: 432 (antes 360)
+#   5. Guardado del mejor episodio: step_XX.ply + positions.ply + info.txt
+#
+# Problemas identificados que motivan v3:
+#   1. DDPG/DDQN siempre van a pos_idx=0 → plateau a 80% (sin exploración)
+#   2. DDPG: NaN en critic_loss y policy_loss con initial_scale=1.0
+#   3. Obs no incluye historial de visitas → agente no sabe qué posiciones exploró
+#   4. Sin penalidad por revisitar → incentivo para quedarse en pos_0
+
+cylinder:
+  radius: 2.0           # metros
+  num_azimuths: 36      # 0° a 350° en pasos de 10°
+  num_heights: 12       # alturas: np.linspace(0.1, 3.5, 12)
+  height_max: 3.5       # metros — supera ápice del maíz (~2.6m)
+  total_candidates: 432 # 36 × 12
+
+lidar:
+  range: 10.0
+  channels: 70
+  vertical_fov: [-45, 45]
+  horizontal_resolution: 0.625
+  horizontal_fov: [-180, 180]
+
+coverage:
+  delta: 0.02
+  success_threshold: 0.97
+
+ground_truth:
+  file: data/ground_truth_cloud.npy
+  num_points: 5589
+
+episode:
+  max_movements: 25
+  episode_time: 5.0
+
+networks:
+  layers: [512, 256, 128]
+  activations: elu
+  observation_space: 3024   # 432 candidates × 7 semantic channels
+  action_space: 432
+
+rewards:
+  rew_scale_alive: -0.05
+  rew_scale_coverage: 3.0
+  rew_scale_frontier: 0.5
+  rew_scale_milestone: 2.0
+  rew_scale_success: 10.0
+  rew_scale_efficiency: 8.0
+  rew_scale_timeout: -2.0
+  milestones: [0.80, 0.85, 0.90, 0.95]
+  rew_scale_revisit: null   # no existía en v2
+
+ppo:
+  learning_rate: 2.5e-04
+  kl_threshold: 0.016
+  rollouts: 32
+  learning_epochs: 8
+  mini_batches: 8
+
+ddpg:
+  actor_learning_rate: 3.0e-04
+  critic_learning_rate: 3.0e-04
+  grad_norm_clip: 1.0
+  random_timesteps: 1000
+  learning_starts: 1000
+  replay_buffer: 50000
+  batch_size: 256
+  discount_factor: 0.99
+  polyak: 0.005
+  exploration_noise: OrnsteinUhlenbeck
+  ou_theta: 0.15
+  ou_sigma: 0.2
+  initial_scale: 1.0        # causaba NaN (antes de fix era 0.3)
+  final_scale: 0.01
+  exploration_timesteps: 200000
+
+ddqn:
+  learning_rate: 3.0e-04
+  grad_norm_clip: null
+  random_timesteps: 1000
+  learning_starts: 1000
+  replay_buffer: 50000
+  batch_size: 256
+  discount_factor: 0.99
+  polyak: 0.005
+  initial_epsilon: 1.0
+  final_epsilon: 0.05
+  exploration_timesteps: 200000
+
+training:
+  num_envs: 4
+  env_spacing: 12.0
+  decimation: 2

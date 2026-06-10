@@ -1,0 +1,6 @@
+checkpoint: logs/skrl/nbv_ppo_direct_v2_h12/2026-06-03_17-34-50_ppo_torch/checkpoints/best_agent.pt
+obs_dim: 3024
+action_dim: 432
+hidden_dims: [512, 256, 128]
+onnx: data/deploy/policy.onnx
+scaler: data/deploy/scaler.npz

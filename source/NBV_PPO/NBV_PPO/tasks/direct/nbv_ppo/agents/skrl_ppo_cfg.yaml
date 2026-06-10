@@ -45,10 +45,10 @@ agent:
   mini_batches: 8
   discount_factor: 0.99
   lambda: 0.95
-  learning_rate: 5.0e-04
+  learning_rate: 2.5e-04
   learning_rate_scheduler: KLAdaptiveLR
   learning_rate_scheduler_kwargs:
-    kl_threshold: 0.008
+    kl_threshold: 0.016
   state_preprocessor: RunningStandardScaler
   state_preprocessor_kwargs: null
   value_preprocessor: RunningStandardScaler
@@ -66,7 +66,7 @@ agent:
   time_limit_bootstrap: False
   # logging and checkpoint
   experiment:
-    directory: "nbv_ppo_direct"
+    directory: "nbv_ppo_direct_v2_h12"
     experiment_name: ""
     write_interval: 32
     checkpoint_interval: 1000

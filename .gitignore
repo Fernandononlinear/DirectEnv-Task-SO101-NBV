@@ -84,3 +84,10 @@ notebooks/*.npy
 notebooks/.ipynb_checkpoints/
 data/ground_truth*.npz
 data/ground_truth_cloud.npy
+
+# Deployment artifacts (large binaries — regenerar con export_policy.py)
+data/deploy/*.onnx
+data/deploy/*.npz
+
+# Diagnostic figures at repo root
+/diagnose_coverage*.png

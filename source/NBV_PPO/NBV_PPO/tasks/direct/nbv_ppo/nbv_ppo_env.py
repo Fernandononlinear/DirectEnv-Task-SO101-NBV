@@ -27,6 +27,36 @@ from isaacsim.core.prims import XFormPrim
 from .nbv_ppo_env_cfg import NbvPpoEnvCfg
 
 
+# ── PLY helpers (usados por _save_best_episode) ────────────────────────────── #
+
+def _write_ply_xyz(points: np.ndarray, path: str) -> None:
+    """PLY binario XYZ sin atributos adicionales."""
+    pts = np.asarray(points, dtype=np.float32)
+    with open(path, "wb") as f:
+        f.write((
+            f"ply\nformat binary_little_endian 1.0\n"
+            f"element vertex {len(pts)}\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "end_header\n"
+        ).encode())
+        f.write(pts.tobytes())
+
+
+def _write_ply_with_scalar(points: np.ndarray, scalars: np.ndarray, path: str) -> None:
+    """PLY ASCII con propiedad escalar visit_order para colorizar en MeshLab."""
+    pts = np.asarray(points, dtype=np.float32)
+    with open(path, "w") as f:
+        f.write(
+            f"ply\nformat ascii 1.0\n"
+            f"element vertex {len(pts)}\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "property float visit_order\n"
+            "end_header\n"
+        )
+        for p, s in zip(pts, scalars):
+            f.write(f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f} {float(s):.0f}\n")
+
+
 class NbvPpoEnv(DirectRLEnv):
     cfg: NbvPpoEnvCfg
 
@@ -40,9 +70,9 @@ class NbvPpoEnv(DirectRLEnv):
     # LE format: [run_len, logodds_cls0..5, logodds_others] → 8 values
     NUM_SEMANTIC_CLASSES: int = 6   # PTv3: Soil(0), Stem(1), Leaf(2), Tassel(3), Corn(4), Pot(5)
     NUM_SEMANTIC_CHANNELS: int = 7  # NUM_SEMANTIC_CLASSES + others
-    NUM_CANDIDATES: int = 360       # action_space = nbv_n_positions
+    NUM_CANDIDATES: int = 432       # action_space = nbv_n_positions (v2: 36×12)
 
-    # Observation: 360 candidates × 7 semantic channels = 2520
+    # Observation: 432 candidates × 7 semantic channels = 3024
     SEMANTIC_OBS_DIM: int = NUM_CANDIDATES * NUM_SEMANTIC_CHANNELS
 
     # Target classes for semantic reward (PTv3 class IDs)
@@ -64,7 +94,6 @@ class NbvPpoEnv(DirectRLEnv):
         self._plant_initial_quat = torch.tensor(initial_rot, dtype=torch.float32, device=self.device)
         self._plant_quat_w[:, :] = self._plant_initial_quat
 
-        print(f"El entorno se esta ejecutando en: {self.device}")
 
         # Semantic reward buffer — filled by _query_getrle_obs each step
         self._semantic_reward_buf = torch.zeros(self.num_envs, device=self.device)
@@ -113,6 +142,17 @@ class NbvPpoEnv(DirectRLEnv):
         # (evita el lag de 1 step entre XFormPrim y lidar.data.pos_w)
         self._intended_lidar_pos_w = np.tile(self.initial_position, (self.num_envs, 1))
         self._intended_lidar_quat_w = np.tile([1.0, 0.0, 0.0, 0.0], (self.num_envs, 1))
+
+        # ── Best-episode recording ─────────────────────────────────────────── #
+        self._ep_step_clouds: list[list] = [[] for _ in range(self.num_envs)]
+        self._ep_pos_indices: list[list] = [[] for _ in range(self.num_envs)]
+        self._visited_positions: list[set] = [set() for _ in range(self.num_envs)]
+        self._best_episode_cov: float = -1.0
+        self._best_ep_dir: str = os.path.join(
+            self.cfg.log_dir if self.cfg.log_dir else "logs/best_episodes",
+            "best_episodes"
+        )
+        os.makedirs(self._best_ep_dir, exist_ok=True)
 
         # GetRLE proxy subprocess — initialized after ROS block
         self._getrle_proc   = None
@@ -174,16 +214,10 @@ class NbvPpoEnv(DirectRLEnv):
             ]
             # Alias for env 0 used by legacy RViz config
             self._semantic_pub = self._semantic_pubs[0]
-            print("[ROS2] Publisher para /clock creado")
-            print("[ROS2] Publisher para /nbv/pose_lidar creado")
-            print("[ROS2] Publisher para /nbv/plant_pointcloud creado")
-            print(f"[ROS2] Publishers para /nbv/semantic_pointcloud_0..{self.num_envs-1} creados")
-            print("[ROS2] Publisher para /nbv/camera/image_raw creado")
 
             self._tf_broadcaster = TransformBroadcaster(self._ros_node)
             self._static_tf_broadcaster = StaticTransformBroadcaster(self._ros_node)
             self._plant_tf_published = False
-            print("[ROS2] StaticTransformBroadcaster para plant_frame creado")
 
             # GetRLE proxy subprocess (system Python 3.12 + workspace sourced)
             # Isaac Lab uses Kit Python 3.11 which cannot load Python-3.12-compiled
@@ -302,7 +336,6 @@ class NbvPpoEnv(DirectRLEnv):
             self._ros_thread.start()
 
             self._ros_enabled = True
-            print("[ROS2] Nodo ROS2 inicializado correctamente (JAZZY)")
 
         except Exception as e:
             print(f"[ROS2] ROS2 no disponible, continuando sin bridge: {e}")
@@ -312,9 +345,9 @@ class NbvPpoEnv(DirectRLEnv):
         n = self.cfg.nbv_n_positions
         self._plant_offset = np.array([0.0, 3.5, 0.0], dtype=np.float32)
 
-        # Uniform grid on the cylinder: n_theta × n_z ≈ n.
-        # Fix n_z=10 to match GT scan height resolution; n_theta fills the rest.
-        n_z     = 10
+        # Uniform grid on the cylinder: n_theta × n_z = n.
+        # n_z comes from config (nbv_n_heights); n_theta fills the rest.
+        n_z     = self.cfg.nbv_n_heights
         n_theta = int(np.ceil(n / n_z))
         thetas = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
         zs     = np.linspace(0.1, self.cfg.nbv_cylinder_height, n_z)
@@ -414,27 +447,6 @@ class NbvPpoEnv(DirectRLEnv):
         # Usar pos_w/quat_w real del sensor (misma fuente que hits_w)
         lidar_pos = self.lidar.data.pos_w[0].cpu().numpy()   # (x, y, z)
         lidar_quat = self.lidar.data.quat_w[0].cpu().numpy()  # (w, x, y, z)
-
-        # DEBUG: comparar quat real vs intentado para detectar desfase de 180°
-        if self.common_step_counter % 50 == 0:
-            intended_q = self._intended_lidar_quat_w[0]
-            intended_p = self._intended_lidar_pos_w[0]
-            plant_p = self._plant_pos_w[0].cpu().numpy()
-            # Vector sensor→plant esperado (en world)
-            v = plant_p - lidar_pos
-            v = v / (np.linalg.norm(v) + 1e-8)
-            # Aplicar quat real al eje +X local para ver hacia dónde mira
-            qw, qx, qy, qz = lidar_quat
-            # Rotar (1,0,0) por quat: forward = q * (1,0,0) * q^-1
-            fwd_x = 1 - 2*(qy*qy + qz*qz)
-            fwd_y = 2*(qx*qy + qw*qz)
-            fwd_z = 2*(qx*qz - qw*qy)
-            fwd = np.array([fwd_x, fwd_y, fwd_z])
-            print(f"[TF DBG step={self.common_step_counter}] "
-                  f"pos_real={lidar_pos.round(2)} pos_intended={intended_p.round(2)} "
-                  f"quat_real={lidar_quat.round(2)} quat_intended={intended_q.round(2)} "
-                  f"fwd_local+X={fwd.round(2)} expected→plant={v.round(2)} "
-                  f"dot={np.dot(fwd, v):+.2f}")
 
         tf_msg = TransformStamped()
         tf_msg.header.stamp = stamp or self._ros_node.get_clock().now().to_msg()
@@ -547,7 +559,12 @@ class NbvPpoEnv(DirectRLEnv):
         self.movement_count_buf += 1
 
     def _apply_action(self) -> None:
-        idx = torch.argmax(self.actions, dim=-1)
+        # Discrete (DDQN): actions shape=(num_envs,) — already an index
+        # Continuous (PPO/DDPG): actions shape=(num_envs, 360) — take argmax
+        if self.actions.dim() == 1:
+            idx = self.actions.long()
+        else:
+            idx = torch.argmax(self.actions, dim=-1)
 
         for env_idx in range(self.num_envs):
             pos_idx = idx[env_idx].item()
@@ -588,47 +605,8 @@ class NbvPpoEnv(DirectRLEnv):
     def _get_observations(self) -> dict:
         hits_w = self.lidar.data.ray_hits_w
 
-        if self.common_step_counter == 1:
-            env_idx = 0
-            lidar_pos = self.lidar.data.pos_w[env_idx].cpu().numpy()
-            lidar_quat = self.lidar.data.quat_w[env_idx].cpu().numpy()
-            maiz_pos = self._plant_pos_w[env_idx].cpu().numpy()
-
-            hits = hits_w[env_idx].cpu().numpy()
-            inf_mask = ~np.isfinite(hits).all(axis=1)
-            valid_hits = hits[~inf_mask]
-
-            print("=" * 50)
-            print(f"LIDAR pos:  {lidar_pos}")
-            print(f"LIDAR quat: {lidar_quat} (wxyz)")
-            print(f"MAIZ pos:   {maiz_pos}")
-            vec_to_maiz = maiz_pos - lidar_pos
-            print(f"Vector lidar->maiz: {vec_to_maiz}")
-            print(f"Distancia al maiz: {np.linalg.norm(vec_to_maiz):.3f} m")
-            print(f"Rayos totales: {len(hits)}, Validos: {len(valid_hits)}, Inf: {inf_mask.sum()}")
-            if len(valid_hits) > 0:
-                print(f"Hits validos -- media: {valid_hits.mean(axis=0)}")
-            else:
-                print("NO HAY HITS VALIDOS -- lidar no apunta al maiz")
-            print("=" * 50)
-
         # Semantic observations via GetRLE service (semantic octree)
         obs = self._query_getrle_obs(hits_w)
-
-        # Freq=7: primo que no divide 25 (steps/episodio) → siempre captura mid-episodio
-        if self.common_step_counter % 7 == 0:
-            lidar_sensor_pos = self.lidar.data.pos_w[0].cpu().numpy()
-            lidar_intended_pos = self._intended_lidar_pos_w[0]
-            origin_debug = self.scene.env_origins[0].cpu().numpy()
-            total_rays = self.LIDAR_HEIGHT * self.LIDAR_WIDTH
-            valid_rays = torch.isfinite(hits_w[0]).all(dim=-1).sum()
-            ep_step = self.movement_count_buf[0].item()
-            print(
-                f"[DBG step={self.common_step_counter:5d} ep_step={ep_step:2d}] "
-                f"sensor={lidar_sensor_pos.round(2)} "
-                f"intended={lidar_intended_pos.round(2)} "
-                f"valid={valid_rays}/{total_rays}"
-            )
 
         if self._ros_enabled:
             try:
@@ -681,6 +659,8 @@ class NbvPpoEnv(DirectRLEnv):
                     env_origin = self.scene.env_origins[env_idx].cpu().numpy()
                     new_pts_local = (new_pts - env_origin).astype(np.float32)
 
+                    self._ep_step_clouds[env_idx].append(new_pts.copy())
+
                     for idx_list in self._gt_tree.query_ball_point(
                             new_pts_local, r=self.cfg.coverage_delta):
                         if idx_list:
@@ -688,6 +668,14 @@ class NbvPpoEnv(DirectRLEnv):
                     buf = self._rec_cloud[env_idx]
                     if len(buf) < 5000:
                         self._rec_cloud[env_idx] = np.vstack([buf, new_pts_local])
+
+        # Visited mask: 432 binary floats (1 = already visited this episode)
+        visited_mask = np.zeros((self.num_envs, self.NUM_CANDIDATES), dtype=np.float32)
+        for env_idx in range(self.num_envs):
+            for idx in self._visited_positions[env_idx]:
+                visited_mask[env_idx, idx] = 1.0
+        visited_t = torch.tensor(visited_mask, device=self.device, dtype=torch.float32)
+        obs = torch.cat([obs, visited_t], dim=-1)
 
         return {"policy": obs}
     
@@ -749,28 +737,6 @@ class NbvPpoEnv(DirectRLEnv):
             [  2*(qx*qy+qw*qz), 1-2*(qx*qx+qz*qz),   2*(qy*qz-qw*qx)],
             [  2*(qx*qz-qw*qy),   2*(qy*qz+qw*qx), 1-2*(qx*qx+qy*qy)],
         ])
-
-        # ── diagnostic log (step 1 only) ──────────────────────────────────────
-        if self.common_step_counter == 1:
-            plant_w   = self._plant_pos_w[env_idx].cpu().numpy()
-            plant_cam = (plant_w - cam_pos) @ R           # world → cam_world
-            depth = plant_cam[0]
-            if depth > 0.01:
-                u_p = fx * (-plant_cam[1]) / depth + cx
-                v_p = fy * (-plant_cam[2]) / depth + cy
-            else:
-                u_p, v_p = -1.0, -1.0
-            fwd_world = R @ np.array([1., 0., 0.])        # cam +X in world
-            print("=" * 60)
-            print("[PROJ DBG] Using _intended_lidar pose (not stale camera.data)")
-            print(f"  cam_pos={cam_pos.round(3)}  quat_w={quat_w.round(3)}")
-            print(f"  K: fx={fx:.1f} fy={fy:.1f} cx={cx:.1f} cy={cy:.1f}")
-            print(f"  camera fwd in world (+X_cam)={fwd_world.round(3)}")
-            print(f"  plant_world={plant_w.round(3)}")
-            print(f"  plant_cam  ={plant_cam.round(3)}  (X>0 = in front)")
-            print(f"  plant projected → u={u_p:.1f}  v={v_p:.1f}  "
-                  f"(image {W}×{H}, center={W//2},{H//2})")
-            print("=" * 60)
 
         pts          = hits_w[env_idx].cpu().numpy()
         valid_finite = np.isfinite(pts).all(axis=1)
@@ -863,15 +829,6 @@ class NbvPpoEnv(DirectRLEnv):
         )
         rgb_f32 = rgb_u32.view(np.float32)  # reinterpret bits, no conversion
 
-        if self.common_step_counter % 100 == 0:
-            valid_pts = pts[np.isfinite(pts).all(axis=1)]
-            colored   = (rgb_u32[np.isfinite(pts).all(axis=1)] > 0).sum()
-            if len(valid_pts) > 0:
-                print(
-                    f"[PC RGB] step={self.common_step_counter} "
-                    f"valid={len(valid_pts)} colored={colored}/{len(valid_pts)}"
-                )
-
         dt = np.dtype([('x', np.float32), ('y', np.float32), ('z', np.float32),
                        ('rgb', np.float32)])
         arr = np.zeros(total, dtype=dt)
@@ -911,28 +868,6 @@ class NbvPpoEnv(DirectRLEnv):
         pts = pts_local.cpu().numpy().astype(np.float32)
 
         pts = np.stack([pts[:, 2], pts[:, 1], -pts[:, 0]], axis=1)
-
-        if not hasattr(self, '_debug_count'):
-            self._debug_count = 0
-        self._debug_count += 1
-        if self._debug_count % 100 == 0:
-            valid_mask_debug = np.isfinite(pts).all(axis=1)
-            pts_valid = pts[valid_mask_debug]
-            if len(pts_valid) > 0:
-                r = np.linalg.norm(pts_valid, axis=1)
-                elev_rad = np.arcsin(np.clip(pts_valid[:, 2] / r, -1.0, 1.0))
-                elev_deg = np.degrees(elev_rad)
-                az_rad = np.arctan2(pts_valid[:, 1], pts_valid[:, 0])
-                az_deg = np.degrees(az_rad)
-                print(f"\n[NVBLOX DEBUG] step={self.common_step_counter}, valid_pts={len(pts_valid)}")
-                print(f"  Elevacion: min={elev_deg.min():.1f}, max={elev_deg.max():.1f}, media={elev_deg.mean():.1f}")
-                print(f"  Azimuth:   min={az_deg.min():.1f}, max={az_deg.max():.1f}")
-                print(f"  Distancia: min={r.min():.4f}m, max={r.max():.4f}m")
-                print(f"  FOV nvblox espera: +/-50 -> elevacion en [-50, +50]")
-                if np.any(elev_deg > 50.0) or np.any(elev_deg < -50.0):
-                    print(f"  Puntos FUERA del FOV nvblox!")
-                else:
-                    print(f"  Todos los puntos dentro del FOV nvblox")
 
         if pts.shape[0] < total:
             pad = np.full((total - pts.shape[0], 3), np.nan, dtype=np.float32)
@@ -1168,18 +1103,6 @@ class NbvPpoEnv(DirectRLEnv):
 
         payload = struct.pack('!I', self.num_envs) + batch.tobytes()
 
-        # Diagnostic: on the first call confirm the batch shape & first env
-        if not getattr(self, "_proxy_send_logged", False):
-            print(
-                f"[GetRLE→proxy] num_envs={self.num_envs} "
-                f"batch.shape={batch.shape} (expect {self.num_envs} × {n_floats}) "
-                f"payload_bytes={len(payload)} "
-                f"env0 origin={batch[0, :3].tolist()} "
-                f"env0 first_cand={batch[0, 3:6].tolist()} "
-                f"cylinder_positions.shape={self.cylinder_positions.shape}"
-            )
-            self._proxy_send_logged = True
-
         import time as _time
         _t0 = _time.perf_counter()
 
@@ -1223,22 +1146,6 @@ class NbvPpoEnv(DirectRLEnv):
 
         # Smoke test logging: every 50 calls, report 3 of 4 metrics
         # (frecuencia del octree se ve en los logs del semantic_octomap_node).
-        self._smoke_step_count = getattr(self, "_smoke_step_count", 0) + 1
-        if self._smoke_step_count % 50 == 0:
-            obs_sum = float(obs_tensor.abs().sum().item())
-            per_channel_var = (
-                obs_tensor.view(self.num_envs, self.NUM_CANDIDATES,
-                                self.NUM_SEMANTIC_CHANNELS)
-                .var(dim=1).mean(dim=0)
-            )  # shape (7,)
-            nonzero_channels = int((per_channel_var > 1e-6).sum().item())
-            print(
-                f"[smoke@step{self._smoke_step_count}] "
-                f"obs_sum={obs_sum:.2f} latency={_latency_ms:.1f}ms "
-                f"nonzero_channels={nonzero_channels}/{self.NUM_SEMANTIC_CHANNELS} "
-                f"per_channel_var={per_channel_var.detach().cpu().numpy().round(4).tolist()}"
-            )
-
         return obs_tensor
 
     # ── Semantic accumulation + segmentation ─────────────────────────────── #
@@ -1296,9 +1203,6 @@ class NbvPpoEnv(DirectRLEnv):
                 return
 
             self._publish_semantic_cloud(buf, labels_4, stamp, env_idx=env_idx)
-
-        if self.common_step_counter % 50 == 0 and self._seg_available:
-            print(f"[SEG acc] step={self.common_step_counter} envs={self.num_envs}")
 
     def _publish_semantic_cloud(self, coord: np.ndarray, labels_4cls: np.ndarray,
                                 stamp=None, env_idx: int = 0) -> None:
@@ -1421,6 +1325,11 @@ class NbvPpoEnv(DirectRLEnv):
 
             # Per-episode accumulators
             self._ep_steps[env_idx]  += 1
+            pos_idx = int(self._current_position_idx[env_idx])
+            if pos_idx in self._visited_positions[env_idx]:
+                rewards[env_idx] += self.cfg.rew_scale_revisit
+            self._visited_positions[env_idx].add(pos_idx)
+            self._ep_pos_indices[env_idx].append(pos_idx)
             self._ep_ig_sum[env_idx] += delta
             is_redundant = 1.0 if delta < 1e-5 else 0.0
             self._ep_zero_ig[env_idx] += int(is_redundant)
@@ -1475,6 +1384,51 @@ class NbvPpoEnv(DirectRLEnv):
 
         return rewards
 
+    # ── Best-episode recording ─────────────────────────────────────────────── #
+
+    def _save_best_episode(self, env_idx: int, coverage: float) -> None:
+        """Guarda nube por paso + posiciones del mejor episodio hasta ahora."""
+        import shutil
+        steps = int(self._ep_steps[env_idx])
+        algo  = getattr(self.cfg, "algo_name", "unknown").upper()
+        tag   = f"cov{coverage:.3f}_steps{steps:02d}_{algo}"
+        outdir = os.path.join(self._best_ep_dir, tag)
+
+        # Borrar carpeta anterior (rolling best — solo guardamos el mejor)
+        for old in os.listdir(self._best_ep_dir):
+            old_path = os.path.join(self._best_ep_dir, old)
+            if os.path.isdir(old_path):
+                shutil.rmtree(old_path)
+
+        os.makedirs(outdir, exist_ok=True)
+        origin = self.scene.env_origins[env_idx].cpu().numpy()
+
+        # Nube LiDAR por cada paso visitado
+        for i, cloud_local in enumerate(self._ep_step_clouds[env_idx]):
+            _write_ply_xyz(cloud_local + origin, os.path.join(outdir, f"step_{i:02d}.ply"))
+
+        # Posiciones visitadas con scalar visit_order
+        indices = self._ep_pos_indices[env_idx]
+        if indices:
+            pos_world = self.cylinder_positions[indices] + origin
+            _write_ply_with_scalar(
+                pos_world,
+                np.arange(len(indices), dtype=np.float32),
+                os.path.join(outdir, "positions.ply"),
+            )
+
+        # Metadatos en texto plano
+        with open(os.path.join(outdir, "info.txt"), "w") as f:
+            f.write(f"algorithm: {algo}\n")
+            f.write(f"coverage: {coverage:.4f}\n")
+            f.write(f"steps: {steps}\n\n")
+            f.write("step  pos_idx       x       y       z\n")
+            for i, idx in enumerate(indices):
+                p = self.cylinder_positions[idx] + origin
+                f.write(f"{i:4d}  {idx:6d}  {p[0]:7.3f} {p[1]:7.3f} {p[2]:7.3f}\n")
+
+        print(f"[NBV] ★ Nuevo mejor episodio: cov={coverage:.3f}  pasos={steps}  → {outdir}/")
+
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.movement_count_buf >= self.cfg.max_movements
         success  = torch.tensor(self._success_awarded, dtype=torch.bool, device=self.device)
@@ -1511,10 +1465,6 @@ class NbvPpoEnv(DirectRLEnv):
         # en world frame → el mapa queda borroso/incompleto. La planta debe estar
         # siempre en la misma orientación para que la TSDF sea coherente entre episodios.
         new_plant_quat = self._plant_initial_quat.unsqueeze(0).repeat(len(env_ids), 1)
-
-        if self.common_step_counter == 0:
-            for i, env_idx in enumerate(env_ids):
-                print(f"Env {env_idx}: pos={new_plant_pos[i].cpu().numpy()}, yaw=0.0 (fixed)")
 
         for i, env_idx in enumerate(env_ids):
             self._maiz_xforms[env_idx].set_world_poses(
@@ -1558,6 +1508,13 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.movement_count_buf[env_ids] = 0
 
+        # Guardar mejor episodio antes de limpiar los buffers
+        for env_idx in env_ids:
+            cov = float(self._prev_recall[env_idx])
+            if cov > self._best_episode_cov and self._ep_step_clouds[env_idx]:
+                self._best_episode_cov = cov
+                self._save_best_episode(env_idx, cov)
+
         # Limpiar buffer de acumulación y todos los contadores por episodio
         for env_idx in env_ids:
             self._cloud_buffers[env_idx]  = np.empty((0, 3), dtype=np.float32)
@@ -1573,3 +1530,6 @@ class NbvPpoEnv(DirectRLEnv):
             self._prev_frontier[env_idx]  = 0.0
             self._milestone_awarded[env_idx] = np.zeros(
                 len(self.cfg.milestone_thresholds), dtype=bool)
+            self._ep_step_clouds[env_idx] = []
+            self._ep_pos_indices[env_idx] = []
+            self._visited_positions[env_idx] = set()

@@ -1,0 +1,90 @@
+seed: 42
+
+
+# Models are instantiated using skrl's model instantiator utility
+# https://skrl.readthedocs.io/en/latest/api/utils/model_instantiators.html
+models:
+  separate: True
+  policy:  # actor — outputs 360-dim continuous vector; env takes argmax to select viewpoint
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS
+  target_policy:
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS
+  critic:  # Q(s,a) — concatenates observations (2520) + actions (360) = 2880 inputs
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS_ACTIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ONE
+  target_critic:
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS_ACTIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ONE
+
+
+# Replay memory
+memory:
+  class: RandomMemory
+  memory_size: 15000
+
+
+# DDPG agent configuration
+# https://skrl.readthedocs.io/en/latest/api/agents/ddpg.html
+agent:
+  class: DDPG
+  gradient_steps: 1
+  batch_size: 256
+  discount_factor: 0.99
+  polyak: 0.005
+  actor_learning_rate: 1.0e-04
+  critic_learning_rate: 3.0e-04
+  learning_rate_scheduler: null
+  learning_rate_scheduler_kwargs: null
+  state_preprocessor: RunningStandardScaler
+  state_preprocessor_kwargs: null
+  random_timesteps: 1000
+  learning_starts: 1000
+  grad_norm_clip: 0.5
+  exploration:
+    noise: OrnsteinUhlenbeckNoise
+    noise_kwargs:
+      theta: 0.15
+      sigma: 0.2
+      base_scale: 1.0
+    initial_scale: 0.5
+    final_scale: 0.05
+    timesteps: 200000
+  # logging and checkpoint
+  experiment:
+    directory: "nbv_ddpg_direct_v2_h12"
+    experiment_name: ""
+    write_interval: 200
+    checkpoint_interval: 5000
+
+
+# Sequential trainer
+trainer:
+  class: SequentialTrainer
+  timesteps: 500000
+  environment_info: log

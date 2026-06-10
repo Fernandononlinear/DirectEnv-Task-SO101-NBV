@@ -46,9 +46,9 @@ from rclpy.node import Node
 from geometry_msgs.msg import Point
 from semantic_octomap_interfaces.srv import GetRLE  # noqa: E402
 
-NUM_CANDIDATES  = 360
+NUM_CANDIDATES  = 432  # v2: 36 azimuths × 12 heights
 NUM_CHANNELS    = 7    # 6 semantic classes + others
-SERVICE_TIMEOUT = 0.5  # seconds per env
+SERVICE_TIMEOUT = 1.5  # seconds per env
 WAIT_FOR_SERVICE_SEC = 30.0  # max time to wait for each /semantic_octomap_i/query_rle
 
 # Number of independent octree instances — passed as sys.argv[1] at launch

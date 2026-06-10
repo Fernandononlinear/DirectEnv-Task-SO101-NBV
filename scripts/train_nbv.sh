@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Entrena el agente NBV con el algoritmo especificado.
+# Uso: ./scripts/train_nbv.sh [PPO|DDPG|DDQN] [argumentos extra...]
+# Ejemplo: ./scripts/train_nbv.sh DDQN --headless --enable_cameras
+
+ALG=${1:-PPO}
+shift || true  # shift puede fallar si no hay argumentos
+
+case $ALG in
+  PPO)  TASK="Template-Nbv-Ppo-Direct-v0";  ALGO="PPO"  ;;
+  DDPG) TASK="Template-Nbv-Ddpg-Direct-v0"; ALGO="DDPG" ;;
+  DDQN) TASK="Template-Nbv-Ddqn-Direct-v0"; ALGO="DDQN" ;;
+  *)
+    echo "Algoritmo desconocido: '$ALG'"
+    echo "Uso: $0 [PPO|DDPG|DDQN] [argumentos extra...]"
+    exit 1
+    ;;
+esac
+
+echo "[train_nbv] Algoritmo: $ALGO  |  Tarea: $TASK"
+exec python scripts/skrl/train.py --task "$TASK" --algorithm "$ALGO" "$@" \
+    2> >(grep -Ev "getRenderSettings failed|IRenderSettings" >&2)

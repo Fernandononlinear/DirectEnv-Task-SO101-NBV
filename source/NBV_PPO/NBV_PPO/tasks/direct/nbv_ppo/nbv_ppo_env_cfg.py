@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 
+import gymnasium as _gym
+
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
@@ -90,9 +92,9 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     PARENT_PRIM_PATH = "/World"
 
     # spaces
-    action_space = 360
-    # 360 candidates × 7 semantic channels (6 PTv3 classes + others)
-    observation_space = 2520
+    action_space = 432
+    # 432 candidates × 7 semantic channels (6 PTv3 classes + others) + 432 visited mask
+    observation_space = 3456
     state_space = 0
 
     # semantic octree obs dims (must match NbvPpoEnv constants)
@@ -112,12 +114,16 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     # scene
     # Cada env tiene su propio octree semántico (semantic_octomap_i) y su propio
     # tópico /nbv/semantic_pointcloud_i → obs coherentes con las acciones de cada env.
-    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4, env_spacing=8.0, replicate_physics=True)
+    scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4, env_spacing=12.0, replicate_physics=True)
 
-    # NBV cylinder parameters
+    # NBV cylinder parameters  (v2: alturas extendidas a 3.5 m para vistas cenitales)
     nbv_cylinder_radius = 2.0
-    nbv_cylinder_height = 2.5
-    nbv_n_positions = 360   # 36 ángulos × 10 alturas = misma resolución que el GT scan
+    nbv_cylinder_height = 3.5   # v1=2.5; ahora supera el ápice del maíz (~2.6 m)
+    nbv_n_heights = 12          # v1=10; 2 alturas adicionales para vistas cenitales
+    nbv_n_positions = 432       # 36 ángulos × 12 alturas
+
+    # Algorithm identifier (set by train.py to "PPO"/"DDPG"/"DDQN")
+    algo_name: str = "PPO"
 
     # Ground-truth coverage — point cloud based (estándar de literatura NBV)
     gt_cloud_path        = "/home/fondecyt/NBV/NBV_PPO/data/ground_truth_cloud.npy"
@@ -135,7 +141,14 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     rew_scale_success    = 10.0   # bonus al alcanzar f1_success_threshold (0.97)
     rew_scale_efficiency =  8.0   # bonus escalado por pasos restantes (incentiva velocidad)
     rew_scale_timeout    = -2.0   # penalidad si agota max_movements sin éxito
+    rew_scale_revisit    = -1.0   # penalidad por visitar una posición ya visitada este episodio
     # legacy (mantenidos para no romper código existente)
     rew_scale_points  = 0.0
     rew_scale_classes = 0.0
     rew_scale_terminated = 0.0
+
+
+@configclass
+class NbvDdqnEnvCfg(NbvPpoEnvCfg):
+    """DDQN variant: discrete action space (selects one of 432 candidates directly)."""
+    action_space = _gym.spaces.Discrete(432)

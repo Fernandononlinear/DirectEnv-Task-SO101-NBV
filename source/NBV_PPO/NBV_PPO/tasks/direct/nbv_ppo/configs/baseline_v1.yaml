@@ -1,0 +1,70 @@
+# Configuración baseline v1 — vigente hasta 2026-05-23
+# Resultados de TensorBoard en:
+#   logs/skrl/nbv_ppo_direct/    (PPO)
+#   logs/skrl/nbv_ddpg_direct/   (DDPG)
+#   logs/skrl/nbv_ddqn_direct/   (DDQN)
+#
+# Nota: ~8 pasos aleatorios a 80% cobertura es normal para maíz (2.6m).
+# Papers reportan 7-10 pasos aleatorios para tomate (0.7m) — comparable.
+# Problemas identificados que motivan v2:
+#   1. GT solo 5,589 pts — puede no cubrir toda la superficie
+#   2. Alturas cilindro max 2.5m ≈ altura planta → sin vistas cenitales
+#   3. Umbral éxito 97% puede ser físicamente imposible → agente nunca recibe +10
+
+cylinder:
+  radius: 2.0           # metros
+  num_azimuths: 36      # 0° a 350° en pasos de 10°
+  num_heights: 10       # alturas: np.linspace(0.1, 2.5, 10)
+  height_max: 2.5       # metros — aprox. = altura del ápice del maíz
+  total_candidates: 360 # 36 × 10
+
+lidar:
+  range: 10.0            # metros
+  channels: 70           # beams verticales
+  vertical_fov: [-45, 45]  # grados
+  horizontal_resolution: 0.625  # grados/rayo (~576 columnas efectivas)
+  horizontal_fov: [-180, 180]   # 360° completo
+
+coverage:
+  delta: 0.02           # metros — radio de match GT↔hits
+  success_threshold: 0.97  # umbral para episodio exitoso
+
+ground_truth:
+  file: data/ground_truth_cloud.npy
+  num_points: 5589
+  bounds_x: [-0.505, 0.475]
+  bounds_y: [2.964, 4.084]
+  bounds_z: [-0.048, 2.592]
+  note: "Origen desconocido — posiblemente captura parcial, no malla completa"
+
+episode:
+  max_movements: 25
+  episode_time: 5.0     # segundos
+
+ppo:
+  learning_rate: 2.5e-04
+  kl_threshold: 0.016
+  rollouts: 32
+  learning_epochs: 8
+  mini_batches: 8
+
+training:
+  num_envs: 4
+  env_spacing: 12.0
+  service_timeout: 1.5  # segundos (getrle_proxy)
+
+networks:
+  layers: [512, 256, 128]
+  activations: elu
+  observation_space: 2520  # 360 candidates × 7 semantic channels
+  action_space: 360
+
+rewards:
+  rew_scale_coverage: 3.0
+  rew_scale_success: 10.0
+  rew_scale_efficiency: 8.0
+  rew_scale_timeout: -2.0
+  rew_scale_alive: -0.05
+  rew_scale_milestone: 2.0
+  milestones: [0.80, 0.85, 0.90, 0.95]
+  ppo_rewards_shaper_scale: 0.1
