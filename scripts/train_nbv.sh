@@ -19,10 +19,10 @@ case $ALG in
     ;;
 esac
 
-ISAACLAB="${ISAACLAB_PATH:-/home/fondecyt/IsaacLab/isaaclab.sh}"
+ISAACLAB_SH="/home/fondecyt/IsaacLab/isaaclab.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "[train_nbv] Algoritmo: $ALGO  |  Tarea: $TASK"
-exec "$ISAACLAB" -p "$SCRIPT_DIR/scripts/skrl/train.py" \
+exec "$ISAACLAB_SH" -p "$SCRIPT_DIR/scripts/skrl/train.py" \
     --task "$TASK" --algorithm "$ALGO" "$@" \
     2> >(grep -Ev "getRenderSettings failed|IRenderSettings" >&2)
