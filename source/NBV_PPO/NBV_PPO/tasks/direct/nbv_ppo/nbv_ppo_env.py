@@ -520,6 +520,10 @@ class NbvPpoEnv(DirectRLEnv):
             self._dr_xforms: list[XFormPrim] = []
             self._dr_active_plant_idx = np.zeros(1, dtype=np.int32)  # num_envs=1 para DR
 
+            # USD del dataset son Z-up (Blender default) → identidad, sin rotación 90°X
+            _dr_quat = (1.0, 0.0, 0.0, 0.0)
+            self._dr_plant_quat = _dr_quat  # guardado para _reset_idx
+
             for i in range(self._dr_n_plants):
                 plant_spawn = copy.deepcopy(self.cfg.maiz_cfg.spawn)
                 plant_spawn.usd_path = os.path.join(
@@ -530,9 +534,8 @@ class NbvPpoEnv(DirectRLEnv):
                     self._dr_park_x_base + i * self._dr_park_spacing,
                     0.0, 0.0,
                 )
-                # Misma orientación que la planta base (Y-up → Z-up, 90° en X)
                 plant_spawn.func(prim_path, plant_spawn,
-                                 translation=park_pos, orientation=initial_rot)
+                                 translation=park_pos, orientation=_dr_quat)
                 self._dr_xforms.append(
                     XFormPrim(prim_path, reset_xform_properties=False)
                 )
@@ -1535,7 +1538,8 @@ class NbvPpoEnv(DirectRLEnv):
         if self.cfg.use_domain_randomization:
             # ── DR: seleccionar planta aleatoria, swap GT cloud ─────────── #
             from scipy.spatial import KDTree as _KDTree
-            base_quat_cpu = self._plant_initial_quat.cpu().unsqueeze(0)  # (1,4)
+            # USD del dataset son Z-up → identidad (no rotación 90°X)
+            dr_quat = torch.tensor(self._dr_plant_quat, dtype=torch.float32).unsqueeze(0)
 
             for i, env_idx in enumerate(env_ids):
                 prev_slot = int(self._dr_active_plant_idx[env_idx])
@@ -1549,7 +1553,7 @@ class NbvPpoEnv(DirectRLEnv):
                 # Teleportar nueva planta a posición activa
                 self._dr_xforms[new_slot].set_world_poses(
                     positions=torch.tensor(active_pos, dtype=torch.float32).unsqueeze(0),
-                    orientations=base_quat_cpu,
+                    orientations=dr_quat,
                 )
                 # Parkear planta anterior
                 if prev_slot != new_slot:
@@ -1557,7 +1561,7 @@ class NbvPpoEnv(DirectRLEnv):
                         positions=torch.tensor(
                             [park_x_old, 0.0, 0.0], dtype=torch.float32
                         ).unsqueeze(0),
-                        orientations=base_quat_cpu,
+                        orientations=dr_quat,
                     )
 
                 # Actualizar posiciones en el buffer del raycaster
@@ -1577,9 +1581,11 @@ class NbvPpoEnv(DirectRLEnv):
                 self._gt_tree  = _KDTree(pts)
                 self._gt_n     = len(pts)
 
-                # Actualizar buffers de pose de la planta
+                # Actualizar buffers de pose de la planta (quat identidad para USD Z-up)
                 self._plant_pos_w[env_idx]  = active_pos_t
-                self._plant_quat_w[env_idx] = self._plant_initial_quat
+                self._plant_quat_w[env_idx] = torch.tensor(
+                    self._dr_plant_quat, dtype=torch.float32, device=self.device
+                )
 
         else:
             # ── Non-DR: planta en posición fija ─────────────────────────── #
