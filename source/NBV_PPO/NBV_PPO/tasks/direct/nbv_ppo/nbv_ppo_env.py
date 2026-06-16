@@ -1122,6 +1122,22 @@ class NbvPpoEnv(DirectRLEnv):
         
         self._cylinder_marker_pub.publish(marker_array)
 
+    def _reset_octree(self) -> None:
+        """Send a reset message (0x01) to the getrle proxy so all octree nodes are cleared."""
+        import struct as _struct
+        if not (self._ros_enabled and self._getrle_available and self._getrle_proc is not None):
+            return
+        try:
+            with self._getrle_lock:
+                self._getrle_proc.stdin.write(_struct.pack('B', 0x01))
+                self._getrle_proc.stdin.flush()
+                ack = self._getrle_proc.stdout.read(1)
+                if not ack or ack[0] != 0x01:
+                    print("[GetRLE proxy] reset_octomap ack not received")
+        except Exception as e:
+            print(f"[GetRLE proxy] reset_octomap error: {e}")
+            self._getrle_available = False
+
     def _query_getrle_obs(self, hits_w: torch.Tensor) -> torch.Tensor:
         """
         Query the GetRLE proxy subprocess for all envs in a single batch.
@@ -1151,7 +1167,8 @@ class NbvPpoEnv(DirectRLEnv):
             batch[e, :3]  = lidar_pos
             batch[e, 3:]  = candidates.flatten()
 
-        payload = struct.pack('!I', self.num_envs) + batch.tobytes()
+        # Protocol v2: 1-byte type prefix (0x00=query, 0x01=reset) + 4B num_envs + data
+        payload = struct.pack('B', 0x00) + struct.pack('!I', self.num_envs) + batch.tobytes()
 
         import time as _time
         _t0 = _time.perf_counter()
@@ -1544,6 +1561,8 @@ class NbvPpoEnv(DirectRLEnv):
 
         if self.cfg.use_domain_randomization:
             # ── DR: seleccionar planta aleatoria, swap GT cloud ─────────── #
+            # Limpiar el octree semántico antes de arrancar el nuevo episodio
+            self._reset_octree()
             from scipy.spatial import KDTree as _KDTree
             # USD del dataset son Z-up → identidad (no rotación 90°X)
             dr_quat = torch.tensor(self._dr_plant_quat, dtype=torch.float32).unsqueeze(0)

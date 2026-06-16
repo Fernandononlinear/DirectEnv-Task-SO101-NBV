@@ -44,12 +44,18 @@ if _WS_SITE not in sys.path:
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Point
+from std_srvs.srv import Empty as EmptySrv
 from semantic_octomap_interfaces.srv import GetRLE  # noqa: E402
 
 NUM_CANDIDATES  = 432  # v2: 36 azimuths × 12 heights
 NUM_CHANNELS    = 7    # 6 semantic classes + others
 SERVICE_TIMEOUT = 1.5  # seconds per env
+RESET_TIMEOUT   = 2.0  # seconds to wait for reset_octomap service
 WAIT_FOR_SERVICE_SEC = 30.0  # max time to wait for each /semantic_octomap_i/query_rle
+
+# Message type prefix (1 byte) — protocol v2
+MSG_QUERY = 0x00
+MSG_RESET = 0x01
 
 # Number of independent octree instances — passed as sys.argv[1] at launch
 NUM_ENVS_RUNTIME = int(sys.argv[1]) if len(sys.argv) > 1 else 1
@@ -95,8 +101,12 @@ class GetRLEProxy(Node):
             self.create_client(GetRLE, f'/semantic_octomap_{i}/query_rle')
             for i in range(NUM_ENVS_RUNTIME)
         ]
+        self._reset_clients = [
+            self.create_client(EmptySrv, f'/semantic_octomap_{i}/reset_octomap')
+            for i in range(NUM_ENVS_RUNTIME)
+        ]
 
-        # Wait for ALL services to be available
+        # Wait for ALL query_rle services to be available
         for i, client in enumerate(self._clients):
             waited = 0.0
             while not client.wait_for_service(timeout_sec=1.0):
@@ -113,6 +123,20 @@ class GetRLEProxy(Node):
                     )
                     sys.stderr.flush()
                     break
+
+    def reset_all(self) -> bool:
+        """Call reset_octomap on every env octree node. Returns True if all succeed."""
+        futures = [c.call_async(EmptySrv.Request()) for c in self._reset_clients]
+        deadline = time.monotonic() + RESET_TIMEOUT
+        while any(not f.done() for f in futures) and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.01)
+        ok = all(f.done() and f.result() is not None for f in futures)
+        if ok:
+            sys.stderr.write("[getrle-proxy] reset_octomap: all octrees cleared.\n")
+        else:
+            sys.stderr.write("[getrle-proxy] reset_octomap: some nodes timed out.\n")
+        sys.stderr.flush()
+        return ok
 
     def query_batch(self, data: np.ndarray) -> np.ndarray:
         """
@@ -187,13 +211,28 @@ def main():
     stdout = sys.stdout.buffer
 
     while True:
+        # Read 1-byte message type prefix (protocol v2)
+        try:
+            type_byte = _recv_exact(stdin, 1)
+        except EOFError:
+            break
+        msg_type = struct.unpack('B', type_byte)[0]
+
+        if msg_type == MSG_RESET:
+            # Reset all octrees; send back 1-byte ack
+            node.reset_all()
+            stdout.write(struct.pack('B', MSG_RESET))
+            stdout.flush()
+            continue
+
+        # MSG_QUERY: read 4B num_envs then data
         try:
             hdr = _recv_exact(stdin, 4)
         except EOFError:
             break
         num_envs = struct.unpack('!I', hdr)[0]
 
-        n_floats = 3 + NUM_CANDIDATES * 3  # 1083 for 360 candidates
+        n_floats = 3 + NUM_CANDIDATES * 3  # 1083 for 432 candidates
         try:
             raw = _recv_exact(stdin, num_envs * n_floats * 4)
         except EOFError:
