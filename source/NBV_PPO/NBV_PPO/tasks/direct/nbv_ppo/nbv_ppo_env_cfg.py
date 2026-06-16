@@ -130,6 +130,16 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     coverage_delta       = 0.02   # umbral δ en metros (coincide con ρ del GT deduplicado)
     f1_success_threshold = 0.97   # episodio exitoso al alcanzar 97% coverage
 
+    # ── Domain Randomization ──────────────────────────────────────────────── #
+    use_domain_randomization: bool = False
+    """Randomiza la planta en cada episodio entre 100 modelos procedurales."""
+    dataset_path: str            = "/home/fondecyt/maize_dataset_100"
+    """Carpeta con maize_XXXX.usd y maize_XXXX_gt.npy (100 plantas)."""
+    plant_yaw_randomization: bool = False
+    """Aplica yaw aleatorio [0, 2π) a la planta activa en cada reset."""
+    dr_voxel_size: float         = 0.02
+    """Voxel size (m) para deduplicar GT clouds del dataset (= coverage_delta)."""
+
     # Milestones intermedios (bonus único por episodio, guían hacia 97%)
     milestone_thresholds = [0.80, 0.85, 0.90, 0.95]
     rew_scale_milestone  = 2.0    # bonus por cada hito alcanzado

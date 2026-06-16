@@ -509,14 +509,54 @@ class NbvPpoEnv(DirectRLEnv):
 
         prim_utils.create_prim("/World/envs/env_0/Lidar", "Xform")
 
+        # ── Domain Randomization: pre-spawn 100 plantas en posiciones de parking ── #
+        # Las plantas se teletransportan al reset; sólo la activa queda en el área NBV.
+        # IMPORTANTE: deben spawnearse ANTES de clone_environments y de self.lidar = ...
+        # para que el raycaster incluya sus meshes en _initialize_warp_meshes().
+        if self.cfg.use_domain_randomization:
+            self._dr_n_plants    = 100
+            self._dr_park_x_base = 1000.0   # primera planta en x=1000m
+            self._dr_park_spacing = 5.0      # separación entre plantas en parking
+            self._dr_xforms: list[XFormPrim] = []
+            self._dr_active_plant_idx = np.zeros(1, dtype=np.int32)  # num_envs=1 para DR
+
+            for i in range(self._dr_n_plants):
+                plant_spawn = copy.deepcopy(self.cfg.maiz_cfg.spawn)
+                plant_spawn.usd_path = os.path.join(
+                    self.cfg.dataset_path, f"maize_{i+1:04d}.usd"
+                )
+                prim_path = f"/World/DR_Plants/plant_{i+1:04d}"
+                park_pos  = (
+                    self._dr_park_x_base + i * self._dr_park_spacing,
+                    0.0, 0.0,
+                )
+                # Misma orientación que la planta base (Y-up → Z-up, 90° en X)
+                plant_spawn.func(prim_path, plant_spawn,
+                                 translation=park_pos, orientation=initial_rot)
+                self._dr_xforms.append(
+                    XFormPrim(prim_path, reset_xform_properties=False)
+                )
+            print(f"[DR] Pre-spawneadas {self._dr_n_plants} plantas en /World/DR_Plants/")
+
         # SIN RigidBodyAPI: el sensor usará XFormPrimView (USD) como fallback.
         # Con RigidBodyAPI el sensor usaría RigidBodyView (PhysX), pero
         # set_world_poses(usd=True) solo actualiza USD, no PhysX → posición incorrecta.
 
         self.scene.clone_environments(copy_from_source=False)
 
+        # En DR: reemplazar mesh_prim_paths con los 100 paths globales ANTES de
+        # construir el raycaster (los paths se leen una sola vez en _initialize_warp_meshes).
+        if self.cfg.use_domain_randomization:
+            self.cfg.sensor_cfg.mesh_prim_paths = [
+                f"/World/DR_Plants/plant_{i+1:04d}"
+                for i in range(self._dr_n_plants)
+            ]
+
         self.lidar = self.cfg.sensor_cfg.class_type(self.cfg.sensor_cfg)
         self.scene.sensors["ray_caster"] = self.lidar
+
+        # En DR: las posiciones iniciales en _mesh_positions_w corresponden a los
+        # parkings (raycaster las leyó del stage). Nada que hacer aquí.
 
         # RGB camera — spawned by CameraCfg with env_.* pattern after cloning.
         # T_cam_lidar = identity: same position/orientation as LiDAR (world convention).
@@ -1272,6 +1312,44 @@ class NbvPpoEnv(DirectRLEnv):
     def _load_gt_cloud(self):
         """Carga el GT point cloud y construye KDTree para cobertura O(N log M)."""
         from scipy.spatial import KDTree
+
+        if self.cfg.use_domain_randomization:
+            # ── DR: precargar los 100 GT clouds del dataset ──────────────── #
+            # GT del dataset: frame Z-up local (Z=altura 0-3m).
+            # Transform a world frame: pts_world = pts_local + plant_offset
+            # (solo traslación; los GT ya están en Z-up, igual que el frame sim).
+            print("[DR] Precargando 100 GT clouds del dataset...")
+            self._dr_gt_clouds: list[np.ndarray] = []
+            missing = 0
+            for i in range(self._dr_n_plants):
+                gt_path = os.path.join(
+                    self.cfg.dataset_path, f"maize_{i+1:04d}_gt.npy"
+                )
+                if not os.path.exists(gt_path):
+                    print(f"[DR] ADVERTENCIA: {gt_path} no encontrado.")
+                    self._dr_gt_clouds.append(np.zeros((1, 3), dtype=np.float32))
+                    missing += 1
+                    continue
+                pts = np.load(gt_path).astype(np.float32)
+                # Traslación a world frame (env_origin=0 para env_0)
+                pts_world = pts + self._plant_offset
+                # Voxel dedup al mismo δ que coverage_delta para consistencia con GT actual
+                vox = np.round(pts_world / self.cfg.dr_voxel_size).astype(np.int32)
+                _, idx = np.unique(vox, axis=0, return_index=True)
+                self._dr_gt_clouds.append(pts_world[idx])
+
+            n_pts = [len(c) for c in self._dr_gt_clouds]
+            print(
+                f"[DR] {self._dr_n_plants - missing}/100 GT clouds cargados. "
+                f"Puntos: min={min(n_pts)}, max={max(n_pts)}, media={int(np.mean(n_pts))}"
+            )
+            # Inicializar con planta 0; el primer _reset_idx randomizará
+            self._gt_cloud = self._dr_gt_clouds[0]
+            self._gt_tree  = KDTree(self._gt_cloud)
+            self._gt_n     = len(self._gt_cloud)
+            return
+
+        # ── Non-DR: GT cloud único ───────────────────────────────────────── #
         gt_path = self.cfg.gt_cloud_path
         if not os.path.exists(gt_path):
             print(f"[GT] ADVERTENCIA: no se encontró {gt_path}. Coverage = 0 siempre.")
@@ -1454,43 +1532,85 @@ class NbvPpoEnv(DirectRLEnv):
 
         super()._reset_idx(env_ids)
 
-        # Planta en posición fija: env_origin + offset constante.
-        # No se randomiza XY/Z para que nvblox acumule scans del mismo objeto
-        # en la misma posición del mundo entre episodios.
-        base_plant_pos = torch.tensor(self._plant_offset, device=self.device)
-        new_plant_pos = self.scene.env_origins[env_ids] + base_plant_pos
+        if self.cfg.use_domain_randomization:
+            # ── DR: seleccionar planta aleatoria, swap GT cloud ─────────── #
+            from scipy.spatial import KDTree as _KDTree
+            base_quat_cpu = self._plant_initial_quat.cpu().unsqueeze(0)  # (1,4)
 
-        # Orientación fija — sin randomización de yaw.
-        # Con yaw aleatorio nvblox acumula TSDF de distintas orientaciones de la planta
-        # en world frame → el mapa queda borroso/incompleto. La planta debe estar
-        # siempre en la misma orientación para que la TSDF sea coherente entre episodios.
-        new_plant_quat = self._plant_initial_quat.unsqueeze(0).repeat(len(env_ids), 1)
+            for i, env_idx in enumerate(env_ids):
+                prev_slot = int(self._dr_active_plant_idx[env_idx])
+                new_slot  = int(np.random.randint(0, self._dr_n_plants))
 
-        for i, env_idx in enumerate(env_ids):
-            self._maiz_xforms[env_idx].set_world_poses(
-                positions=new_plant_pos[i:i+1].cpu(),
-                orientations=new_plant_quat[i:i+1].cpu(),
+                env_origin = self.scene.env_origins[env_idx].cpu().numpy()
+                active_pos = env_origin + self._plant_offset  # posición activa world
+                park_x_new = self._dr_park_x_base + new_slot  * self._dr_park_spacing
+                park_x_old = self._dr_park_x_base + prev_slot * self._dr_park_spacing
+
+                # Teleportar nueva planta a posición activa
+                self._dr_xforms[new_slot].set_world_poses(
+                    positions=torch.tensor(active_pos, dtype=torch.float32).unsqueeze(0),
+                    orientations=base_quat_cpu,
+                )
+                # Parkear planta anterior
+                if prev_slot != new_slot:
+                    self._dr_xforms[prev_slot].set_world_poses(
+                        positions=torch.tensor(
+                            [park_x_old, 0.0, 0.0], dtype=torch.float32
+                        ).unsqueeze(0),
+                        orientations=base_quat_cpu,
+                    )
+
+                # Actualizar posiciones en el buffer del raycaster
+                active_pos_t = torch.tensor(active_pos, dtype=torch.float32, device=self.device)
+                self.lidar._mesh_positions_w[env_idx, new_slot, :] = active_pos_t
+                if prev_slot != new_slot:
+                    self.lidar._mesh_positions_w[env_idx, prev_slot, :] = torch.tensor(
+                        [park_x_old, 0.0, 0.0], dtype=torch.float32, device=self.device
+                    )
+
+                self._dr_active_plant_idx[env_idx] = new_slot
+
+                # Swap GT cloud: _dr_gt_clouds ya tiene plant_offset aplicado (frame env_0)
+                # Para multi-env: añadir env_origin (para env_0 es [0,0,0])
+                pts = self._dr_gt_clouds[new_slot] + env_origin
+                self._gt_cloud = pts
+                self._gt_tree  = _KDTree(pts)
+                self._gt_n     = len(pts)
+
+                # Actualizar buffers de pose de la planta
+                self._plant_pos_w[env_idx]  = active_pos_t
+                self._plant_quat_w[env_idx] = self._plant_initial_quat
+
+        else:
+            # ── Non-DR: planta en posición fija ─────────────────────────── #
+            base_plant_pos = torch.tensor(self._plant_offset, device=self.device)
+            new_plant_pos  = self.scene.env_origins[env_ids] + base_plant_pos
+            new_plant_quat = self._plant_initial_quat.unsqueeze(0).repeat(len(env_ids), 1)
+
+            for i, env_idx in enumerate(env_ids):
+                self._maiz_xforms[env_idx].set_world_poses(
+                    positions=new_plant_pos[i:i+1].cpu(),
+                    orientations=new_plant_quat[i:i+1].cpu(),
+                )
+
+            self._plant_pos_w[env_ids]  = new_plant_pos
+            self._plant_quat_w[env_ids] = new_plant_quat
+
+            maiz_prim_expr = "/World/envs/env_.*/Maiz"
+            n_maiz = self.lidar._num_meshes_per_env.get(maiz_prim_expr, 1)
+            mesh_offset = self.lidar.mesh_offsets.get(maiz_prim_expr, None)
+            if mesh_offset is not None:
+                mesh_pos_offset, _ = mesh_offset
+                if mesh_pos_offset.dim() == 2:
+                    mesh_pos_offset = mesh_pos_offset[0]
+                mesh_pos_world = new_plant_pos + mesh_pos_offset.to(self.device)
+            else:
+                mesh_pos_world = new_plant_pos
+            self.lidar._mesh_positions_w[env_ids, 0:n_maiz] = (
+                mesh_pos_world.unsqueeze(1).expand(-1, n_maiz, -1)
             )
 
-        self._plant_pos_w[env_ids] = new_plant_pos
-        self._plant_quat_w[env_ids] = new_plant_quat
-
-        # Solo actualizar el slice del Maiz en _mesh_positions_w (shape [envs, total_meshes, 3]).
-        # El Maiz es el primer entry en mesh_prim_paths → índice 0.
-        # Usar broadcast a toda la dim-1 sobreescribía las posiciones de los demás meshes
-        # (ground) con la posición de la planta.
-        maiz_prim_expr = "/World/envs/env_.*/Maiz"
-        n_maiz = self.lidar._num_meshes_per_env.get(maiz_prim_expr, 1)
-        mesh_offset = self.lidar.mesh_offsets.get(maiz_prim_expr, None)
-        if mesh_offset is not None:
-            mesh_pos_offset, _ = mesh_offset
-            if mesh_pos_offset.dim() == 2:
-                mesh_pos_offset = mesh_pos_offset[0]
-            mesh_pos_world = new_plant_pos + mesh_pos_offset.to(self.device)
-        else:
-            mesh_pos_world = new_plant_pos
-        self.lidar._mesh_positions_w[env_ids, 0:n_maiz] = mesh_pos_world.unsqueeze(1).expand(-1, n_maiz, -1)
-
+        # ── Reset LiDAR a posición inicial (común a DR y non-DR) ────────── #
         init_pos = torch.tensor(self.initial_position, device=self.device) + self.scene.env_origins[env_ids]
 
         for i, env_idx in enumerate(env_ids):
