@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Entrena el agente NBV con el algoritmo especificado.
 # Uso: ./scripts/train_nbv.sh [PPO|DDPG|DDQN] [argumentos extra...]
-# Ejemplo: ./scripts/train_nbv.sh DDQN --headless --enable_cameras
+# Ejemplos:
+#   ./scripts/train_nbv.sh PPO --headless
+#   ./scripts/train_nbv.sh PPO --headless --domain-randomization   # DR: 100 plantas
 
 ALG=${1:-PPO}
 shift || true  # shift puede fallar si no hay argumentos
