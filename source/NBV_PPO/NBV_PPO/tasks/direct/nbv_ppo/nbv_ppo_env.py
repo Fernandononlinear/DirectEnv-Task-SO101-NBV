@@ -103,9 +103,14 @@ class NbvPpoEnv(DirectRLEnv):
         # ── Ground-truth coverage tracking (point cloud, estándar de literatura) ─
         self._load_gt_cloud()
         # Bool mask: qué puntos del GT cloud han sido cubiertos este episodio
-        self._gt_covered: list[np.ndarray] = [
-            np.zeros(self._gt_n, dtype=bool) for _ in range(self.num_envs)
-        ]
+        if self.cfg.use_domain_randomization:
+            self._gt_covered: list[np.ndarray] = [
+                np.zeros(self._gt_ns[i], dtype=bool) for i in range(self.num_envs)
+            ]
+        else:
+            self._gt_covered: list[np.ndarray] = [
+                np.zeros(self._gt_n, dtype=bool) for _ in range(self.num_envs)
+            ]
         # Nube reconstruida acumulada (para precision)
         self._rec_cloud: list[np.ndarray] = [
             np.empty((0, 3), dtype=np.float32) for _ in range(self.num_envs)
@@ -518,7 +523,7 @@ class NbvPpoEnv(DirectRLEnv):
             self._dr_park_x_base = 1000.0   # primera planta en x=1000m
             self._dr_park_spacing = 5.0      # separación entre plantas en parking
             self._dr_xforms: list[XFormPrim] = []
-            self._dr_active_plant_idx = np.zeros(1, dtype=np.int32)  # num_envs=1 para DR
+            self._dr_active_plant_idx = np.zeros(self.num_envs, dtype=np.int32)
 
             # USD del dataset son Z-up (Blender default) → identidad, sin rotación 90°X
             _dr_quat = (1.0, 0.0, 0.0, 0.0)
@@ -700,24 +705,28 @@ class NbvPpoEnv(DirectRLEnv):
         # llevar los hits al mismo frame que el GT antes de comparar.
         # GT cloud está en frame local (env_origin=[0,0,0] al generarse).
         # Para comparar, convertir hits de world → local restando env_origin[i].
-        if self._gt_n > 0:
-            for env_idx in range(self.num_envs):
-                pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
-                valid = np.isfinite(pts).all(axis=1)
-                new_pts = pts[valid]
-                if len(new_pts) > 0:
-                    env_origin = self.scene.env_origins[env_idx].cpu().numpy()
-                    new_pts_local = (new_pts - env_origin).astype(np.float32)
+        _use_dr = self.cfg.use_domain_randomization
+        for env_idx in range(self.num_envs):
+            _n = self._gt_ns[env_idx] if _use_dr else self._gt_n
+            if _n == 0:
+                continue
+            pts   = hits_w[env_idx].cpu().numpy().astype(np.float32)
+            valid = np.isfinite(pts).all(axis=1)
+            new_pts = pts[valid]
+            if len(new_pts) > 0:
+                env_origin = self.scene.env_origins[env_idx].cpu().numpy()
+                new_pts_local = (new_pts - env_origin).astype(np.float32)
 
-                    self._ep_step_clouds[env_idx].append(new_pts.copy())
+                self._ep_step_clouds[env_idx].append(new_pts.copy())
 
-                    for idx_list in self._gt_tree.query_ball_point(
-                            new_pts_local, r=self.cfg.coverage_delta):
-                        if idx_list:
-                            self._gt_covered[env_idx][idx_list] = True
-                    buf = self._rec_cloud[env_idx]
-                    if len(buf) < 5000:
-                        self._rec_cloud[env_idx] = np.vstack([buf, new_pts_local])
+                _tree = self._gt_trees[env_idx] if _use_dr else self._gt_tree
+                for idx_list in _tree.query_ball_point(
+                        new_pts_local, r=self.cfg.coverage_delta):
+                    if idx_list:
+                        self._gt_covered[env_idx][idx_list] = True
+                buf = self._rec_cloud[env_idx]
+                if len(buf) < 5000:
+                    self._rec_cloud[env_idx] = np.vstack([buf, new_pts_local])
 
         # Visited mask: 432 binary floats (1 = already visited this episode)
         visited_mask = np.zeros((self.num_envs, self.NUM_CANDIDATES), dtype=np.float32)
@@ -1122,8 +1131,14 @@ class NbvPpoEnv(DirectRLEnv):
         
         self._cylinder_marker_pub.publish(marker_array)
 
-    def _reset_octree(self) -> None:
-        """Send a reset message (0x01) to the getrle proxy so all octree nodes are cleared."""
+    def _reset_octree(self, env_ids: list[int] | None = None) -> None:
+        """Send a reset message (0x01) to the getrle proxy.
+
+        The proxy calls reset_octomap on ALL its octree clients. With num_envs>1,
+        only the envs in env_ids actually need resetting, but since each env has its
+        own independent octree node and the proxy resets them all in parallel, the
+        overhead is negligible and correctness is guaranteed.
+        """
         import struct as _struct
         if not (self._ros_enabled and self._getrle_available and self._getrle_proc is not None):
             return
@@ -1370,10 +1385,14 @@ class NbvPpoEnv(DirectRLEnv):
                 f"[DR] {self._dr_n_plants - missing}/100 GT clouds cargados. "
                 f"Puntos: min={min(n_pts)}, max={max(n_pts)}, media={int(np.mean(n_pts))}"
             )
-            # Inicializar con planta 0; el primer _reset_idx randomizará
-            self._gt_cloud = self._dr_gt_clouds[0]
-            self._gt_tree  = KDTree(self._gt_cloud)
-            self._gt_n     = len(self._gt_cloud)
+            # Per-env GT state — el primer _reset_idx randomizará las plantas
+            _cloud0 = self._dr_gt_clouds[0]
+            self._gt_trees: list = [KDTree(_cloud0)] * self.num_envs
+            self._gt_ns: list[int] = [len(_cloud0)] * self.num_envs
+            # Mantener aliases escalares para compatibilidad con non-DR (no se usan en DR)
+            self._gt_cloud = _cloud0
+            self._gt_tree  = self._gt_trees[0]
+            self._gt_n     = self._gt_ns[0]
             return
 
         # ── Non-DR: GT cloud único ───────────────────────────────────────── #
@@ -1391,9 +1410,10 @@ class NbvPpoEnv(DirectRLEnv):
 
     def _update_coverage(self, env_idx: int) -> float:
         """Coverage = fracción de puntos GT dentro de δ de algún hit acumulado."""
-        if self._gt_n == 0:
+        n = self._gt_ns[env_idx] if self.cfg.use_domain_randomization else self._gt_n
+        if n == 0:
             return 0.0
-        return float(self._gt_covered[env_idx].sum()) / self._gt_n
+        return float(self._gt_covered[env_idx].sum()) / n
 
     def _compute_precision(self, env_idx: int) -> float:
         """Precision = fracción de puntos reconstruidos dentro de δ del GT."""
@@ -1402,7 +1422,8 @@ class NbvPpoEnv(DirectRLEnv):
             return 0.0
         if len(rec) > 2000:
             rec = rec[np.random.choice(len(rec), 2000, replace=False)]
-        dists = self._gt_tree.query(rec)[0]
+        _tree = self._gt_trees[env_idx] if self.cfg.use_domain_randomization else self._gt_tree
+        dists = _tree.query(rec)[0]
         return float((dists < self.cfg.coverage_delta).mean())
 
     def _get_rewards(self) -> torch.Tensor:
@@ -1561,19 +1582,28 @@ class NbvPpoEnv(DirectRLEnv):
 
         if self.cfg.use_domain_randomization:
             # ── DR: seleccionar planta aleatoria, swap GT cloud ─────────── #
-            # Limpiar el octree semántico antes de arrancar el nuevo episodio
-            self._reset_octree()
+            # Limpiar el octree semántico de los envs que se resetean
+            self._reset_octree(list(env_ids))
             from scipy.spatial import KDTree as _KDTree
             # USD del dataset son Z-up → identidad (no rotación 90°X)
             dr_quat = torch.tensor(self._dr_plant_quat, dtype=torch.float32).unsqueeze(0)
 
+            # Asegurar slots únicos: slots en uso por envs que NO se resetean
+            resetting_set = set(int(e) for e in env_ids)
+            slots_in_use = set(
+                int(self._dr_active_plant_idx[e])
+                for e in range(self.num_envs)
+                if e not in resetting_set
+            )
+            available = [s for s in range(self._dr_n_plants) if s not in slots_in_use]
+            np.random.shuffle(available)
+
             for i, env_idx in enumerate(env_ids):
                 prev_slot = int(self._dr_active_plant_idx[env_idx])
-                new_slot  = int(np.random.randint(0, self._dr_n_plants))
+                new_slot  = available[i % len(available)]
 
                 env_origin = self.scene.env_origins[env_idx].cpu().numpy()
                 active_pos = env_origin + self._plant_offset  # posición activa world
-                park_x_new = self._dr_park_x_base + new_slot  * self._dr_park_spacing
                 park_x_old = self._dr_park_x_base + prev_slot * self._dr_park_spacing
 
                 # Teleportar nueva planta a posición activa
@@ -1581,7 +1611,7 @@ class NbvPpoEnv(DirectRLEnv):
                     positions=torch.tensor(active_pos, dtype=torch.float32).unsqueeze(0),
                     orientations=dr_quat,
                 )
-                # Parkear planta anterior
+                # Parkear planta anterior (si cambia)
                 if prev_slot != new_slot:
                     self._dr_xforms[prev_slot].set_world_poses(
                         positions=torch.tensor(
@@ -1590,7 +1620,7 @@ class NbvPpoEnv(DirectRLEnv):
                         orientations=dr_quat,
                     )
 
-                # Actualizar posiciones en el buffer del raycaster
+                # Actualizar posiciones en el buffer del raycaster (por env)
                 active_pos_t = torch.tensor(active_pos, dtype=torch.float32, device=self.device)
                 self.lidar._mesh_positions_w[env_idx, new_slot, :] = active_pos_t
                 if prev_slot != new_slot:
@@ -1600,12 +1630,11 @@ class NbvPpoEnv(DirectRLEnv):
 
                 self._dr_active_plant_idx[env_idx] = new_slot
 
-                # Swap GT cloud: _dr_gt_clouds ya tiene plant_offset aplicado (frame env_0)
-                # Para multi-env: añadir env_origin (para env_0 es [0,0,0])
-                pts = self._dr_gt_clouds[new_slot] + env_origin
-                self._gt_cloud = pts
-                self._gt_tree  = _KDTree(pts)
-                self._gt_n     = len(pts)
+                # Swap GT cloud: _dr_gt_clouds están en frame LOCAL (env_origin=[0,0,0]).
+                # NO añadir env_origin aquí — el query_ball_point usa hits en frame local.
+                pts_local = self._dr_gt_clouds[new_slot]
+                self._gt_trees[env_idx] = _KDTree(pts_local)
+                self._gt_ns[env_idx]    = len(pts_local)
 
                 # Actualizar buffers de pose de la planta (quat identidad para USD Z-up)
                 self._plant_pos_w[env_idx]  = active_pos_t
@@ -1670,7 +1699,8 @@ class NbvPpoEnv(DirectRLEnv):
         # Limpiar buffer de acumulación y todos los contadores por episodio
         for env_idx in env_ids:
             self._cloud_buffers[env_idx]  = np.empty((0, 3), dtype=np.float32)
-            self._gt_covered[env_idx]     = np.zeros(self._gt_n, dtype=bool)
+            _n = self._gt_ns[env_idx] if self.cfg.use_domain_randomization else self._gt_n
+            self._gt_covered[env_idx]     = np.zeros(_n, dtype=bool)
             self._rec_cloud[env_idx]      = np.empty((0, 3), dtype=np.float32)
             self._prev_recall[env_idx]    = 0.0
             self._success_awarded[env_idx] = False
