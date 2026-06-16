@@ -577,6 +577,13 @@ class NbvPpoEnv(DirectRLEnv):
             for i in range(self.cfg.scene.num_envs)
         ]
 
+        # En DR: parquear la planta original lejos para que no se superponga con las DR
+        if self.cfg.use_domain_randomization:
+            _park = torch.tensor([[-500.0, 0.0, 0.0]], dtype=torch.float32)
+            _id_q = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+            for xf in self._maiz_xforms:
+                xf.set_world_poses(positions=_park, orientations=_id_q)
+
         marker_cfg = VisualizationMarkersCfg(
             prim_path="/Visuals/NBV_Markers",
             markers={
