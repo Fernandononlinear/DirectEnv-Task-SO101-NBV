@@ -3,7 +3,13 @@
 # Uso: ./scripts/train_nbv.sh [PPO|DDPG|DDQN] [argumentos extra...]
 # Ejemplos:
 #   ./scripts/train_nbv.sh PPO --headless
-#   ./scripts/train_nbv.sh PPO --headless --domain-randomization   # DR: 100 plantas
+#   ./scripts/train_nbv.sh PPO --headless --domain-randomization --num_envs 4
+#
+# Antes de correr, en otro terminal:
+#   source /opt/ros/jazzy/setup.bash
+#   source ~/workspaces/octree/active-vision/install/local_setup.bash
+#   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+#   ros2 launch semantic_octomap_ros2 semantic_mapping.launch.py num_envs:=4
 
 ALG=${1:-PPO}
 shift || true  # shift puede fallar si no hay argumentos
