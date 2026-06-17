@@ -130,13 +130,7 @@ class GetRLEProxy(Node):
         deadline = time.monotonic() + RESET_TIMEOUT
         while any(not f.done() for f in futures) and time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.01)
-        ok = all(f.done() and f.result() is not None for f in futures)
-        if ok:
-            sys.stderr.write("[getrle-proxy] reset_octomap: all octrees cleared.\n")
-        else:
-            sys.stderr.write("[getrle-proxy] reset_octomap: some nodes timed out.\n")
-        sys.stderr.flush()
-        return ok
+        return all(f.done() and f.result() is not None for f in futures)
 
     def query_batch(self, data: np.ndarray) -> np.ndarray:
         """
