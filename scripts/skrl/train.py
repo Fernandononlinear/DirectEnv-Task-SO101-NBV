@@ -41,6 +41,9 @@ parser.add_argument("--checkpoint", type=str, default=None, help="Path to model 
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
 parser.add_argument("--domain-randomization", action="store_true", default=False,
                     help="Activar Domain Randomization: swapea 1-de-100 plantas procedurales por episodio.")
+parser.add_argument("--run-name", type=str, default=None,
+                    help="Nombre del directorio de logs bajo logs/skrl/ (ej. PPOv3). "
+                         "Sobreescribe agent_cfg['experiment']['directory'].")
 parser.add_argument("--export_io_descriptors", action="store_true", default=False, help="Export IO descriptors.")
 parser.add_argument(
     "--ml_framework",
@@ -139,6 +142,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if args_cli.domain_randomization:
         env_cfg.use_domain_randomization = True
         print("[DR] Domain Randomization activado: 100 plantas procedurales por episodio.")
+    if args_cli.run_name:
+        agent_cfg["agent"]["experiment"]["directory"] = args_cli.run_name
+        print(f"[INFO] Run name overridden: logs/skrl/{args_cli.run_name}/")
 
     # check for invalid combination of CPU device with distributed training
     if args_cli.distributed and args_cli.device is not None and "cpu" in args_cli.device:
