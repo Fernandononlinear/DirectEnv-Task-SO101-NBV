@@ -142,6 +142,12 @@ class NbvPpoEnv(DirectRLEnv):
         self._mbuf_views80  = _buf()  # views_to_80
         self._mbuf_views90  = _buf()  # views_to_90
         self._mbuf_ep_steps = _buf()  # episode length in steps
+        # Métricas de vista TEMPRANA (es donde NBV>random según Burusa 2024;
+        # en el régimen saturado random ya empata, ver project_lidar_sim_real_mismatch)
+        self._mbuf_cov1 = _buf()      # coverage tras la 1ª vista
+        self._mbuf_cov3 = _buf()      # coverage tras la 3ª vista
+        self._mbuf_cov5 = _buf()      # coverage tras la 5ª vista
+        self._mbuf_auc  = _buf()      # AUC de la curva coverage-vs-vistas (normalizada)
 
         # Solución 2: tracking de la posición INTENCIONAL del lidar
         # (evita el lag de 1 step entre XFormPrim y lidar.data.pos_w)
@@ -151,13 +157,18 @@ class NbvPpoEnv(DirectRLEnv):
         # ── Best-episode recording ─────────────────────────────────────────── #
         self._ep_step_clouds: list[list] = [[] for _ in range(self.num_envs)]
         self._ep_pos_indices: list[list] = [[] for _ in range(self.num_envs)]
+        # Curva de coverage por vista (para coverage@k y AUC de vista temprana)
+        self._ep_cov_curve:   list[list] = [[] for _ in range(self.num_envs)]
         self._visited_positions: list[set] = [set() for _ in range(self.num_envs)]
         self._best_episode_cov: float = -1.0
-        self._best_ep_dir: str = os.path.join(
-            self.cfg.log_dir if self.cfg.log_dir else "logs/best_episodes",
-            "best_episodes"
-        )
+        _ep_root = self.cfg.log_dir if self.cfg.log_dir else "logs/best_episodes"
+        self._best_ep_dir: str = os.path.join(_ep_root, "best_episodes")
         os.makedirs(self._best_ep_dir, exist_ok=True)
+
+        # Mejor episodio por eficiencia: menos pasos para alcanzar 80% cobertura
+        self._best_views80: int = 10**9
+        self._best_views80_dir: str = os.path.join(_ep_root, "best_views80_episodes")
+        os.makedirs(self._best_views80_dir, exist_ok=True)
 
         # GetRLE proxy subprocess — initialized after ROS block
         self._getrle_proc   = None
@@ -1438,6 +1449,7 @@ class NbvPpoEnv(DirectRLEnv):
             recall = self._update_coverage(env_idx)
             delta  = float(recall - self._prev_recall[env_idx])
             self._prev_recall[env_idx] = recall
+            self._ep_cov_curve[env_idx].append(float(recall))
 
             rewards[env_idx] += delta * self.cfg.rew_scale_coverage
 
@@ -1507,22 +1519,30 @@ class NbvPpoEnv(DirectRLEnv):
             log["episode/views_to_80"]             = _t(float(np.mean(self._mbuf_views80)))
             log["episode/views_to_90"]             = _t(float(np.mean(self._mbuf_views90)))
             log["episode/steps"]                   = _t(float(np.mean(self._mbuf_ep_steps)))
+        if self._mbuf_cov1:
+            log["episode/coverage_at_view1"] = _t(float(np.mean(self._mbuf_cov1)))
+            log["episode/coverage_at_view3"] = _t(float(np.mean(self._mbuf_cov3)))
+            log["episode/coverage_at_view5"] = _t(float(np.mean(self._mbuf_cov5)))
+            log["episode/coverage_auc"]      = _t(float(np.mean(self._mbuf_auc)))
 
         return rewards
 
     # ── Best-episode recording ─────────────────────────────────────────────── #
 
-    def _save_best_episode(self, env_idx: int, coverage: float) -> None:
-        """Guarda nube por paso + posiciones del mejor episodio hasta ahora."""
+    def _dump_episode(self, env_idx: int, coverage: float, base_dir: str,
+                      tag: str, extra_info: str = "") -> str:
+        """Vuelca nube por paso + posiciones + metadatos a base_dir/tag.
+
+        Hace rolling: borra cualquier carpeta anterior en base_dir (solo se
+        conserva el mejor). Devuelve la ruta de salida.
+        """
         import shutil
-        steps = int(self._ep_steps[env_idx])
-        algo  = getattr(self.cfg, "algo_name", "unknown").upper()
-        tag   = f"cov{coverage:.3f}_steps{steps:02d}_{algo}"
-        outdir = os.path.join(self._best_ep_dir, tag)
+        steps  = int(self._ep_steps[env_idx])
+        outdir = os.path.join(base_dir, tag)
 
         # Borrar carpeta anterior (rolling best — solo guardamos el mejor)
-        for old in os.listdir(self._best_ep_dir):
-            old_path = os.path.join(self._best_ep_dir, old)
+        for old in os.listdir(base_dir):
+            old_path = os.path.join(base_dir, old)
             if os.path.isdir(old_path):
                 shutil.rmtree(old_path)
 
@@ -1544,16 +1564,40 @@ class NbvPpoEnv(DirectRLEnv):
             )
 
         # Metadatos en texto plano
+        algo = getattr(self.cfg, "algo_name", "unknown").upper()
         with open(os.path.join(outdir, "info.txt"), "w") as f:
             f.write(f"algorithm: {algo}\n")
             f.write(f"coverage: {coverage:.4f}\n")
-            f.write(f"steps: {steps}\n\n")
-            f.write("step  pos_idx       x       y       z\n")
+            f.write(f"steps: {steps}\n")
+            if extra_info:
+                f.write(extra_info if extra_info.endswith("\n") else extra_info + "\n")
+            f.write("\nstep  pos_idx       x       y       z\n")
             for i, idx in enumerate(indices):
                 p = self.cylinder_positions[idx] + origin
                 f.write(f"{i:4d}  {idx:6d}  {p[0]:7.3f} {p[1]:7.3f} {p[2]:7.3f}\n")
 
-        print(f"[NBV] ★ Nuevo mejor episodio: cov={coverage:.3f}  pasos={steps}  → {outdir}/")
+        return outdir
+
+    def _save_best_episode(self, env_idx: int, coverage: float) -> None:
+        """Guarda nube por paso + posiciones del mejor episodio por cobertura."""
+        steps  = int(self._ep_steps[env_idx])
+        algo   = getattr(self.cfg, "algo_name", "unknown").upper()
+        tag    = f"cov{coverage:.3f}_steps{steps:02d}_{algo}"
+        outdir = self._dump_episode(env_idx, coverage, self._best_ep_dir, tag)
+        print(f"[NBV] ★ Nuevo mejor episodio (cobertura): "
+              f"cov={coverage:.3f}  pasos={steps}  → {outdir}/")
+
+    def _save_best_views80_episode(self, env_idx: int, coverage: float,
+                                   views80: int) -> None:
+        """Guarda el episodio que alcanza 80% de cobertura en menos pasos."""
+        algo   = getattr(self.cfg, "algo_name", "unknown").upper()
+        tag    = f"views80_{views80:02d}_cov{coverage:.3f}_{algo}"
+        outdir = self._dump_episode(
+            env_idx, coverage, self._best_views80_dir, tag,
+            extra_info=f"views_to_80: {views80}\n",
+        )
+        print(f"[NBV] ★ Nuevo mejor episodio (eficiencia 80%): "
+              f"views_to_80={views80}  cov={coverage:.3f}  → {outdir}/")
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.movement_count_buf >= self.cfg.max_movements
@@ -1570,6 +1614,19 @@ class NbvPpoEnv(DirectRLEnv):
                 v90 = self._views_to_90[env_idx]
                 self._mbuf_views90.append(float(v90 if v90 >= 0 else self.cfg.max_movements))
                 self._mbuf_ep_steps.append(float(steps))
+                # Vista temprana: coverage@k (mantiene el valor final si terminó antes
+                # por éxito) y AUC = coverage promedio sobre un horizonte fijo de
+                # max_movements vistas (curva más rápida → AUC mayor).
+                curve = self._ep_cov_curve[env_idx]
+                if curve:
+                    final = curve[-1]
+                    cov_at = lambda k: float(curve[k - 1]) if len(curve) >= k else float(final)
+                    self._mbuf_cov1.append(cov_at(1))
+                    self._mbuf_cov3.append(cov_at(3))
+                    self._mbuf_cov5.append(cov_at(5))
+                    M = max(int(self.cfg.max_movements), len(curve))
+                    padded = curve + [final] * (M - len(curve))
+                    self._mbuf_auc.append(float(sum(padded[:M]) / M))
 
         died = success
         return died, time_out
@@ -1689,12 +1746,20 @@ class NbvPpoEnv(DirectRLEnv):
 
         self.movement_count_buf[env_ids] = 0
 
-        # Guardar mejor episodio antes de limpiar los buffers
+        # Guardar mejores episodios antes de limpiar los buffers
         for env_idx in env_ids:
             cov = float(self._prev_recall[env_idx])
-            if cov > self._best_episode_cov and self._ep_step_clouds[env_idx]:
+            if not self._ep_step_clouds[env_idx]:
+                continue
+            # (1) mejor por cobertura
+            if cov > self._best_episode_cov:
                 self._best_episode_cov = cov
                 self._save_best_episode(env_idx, cov)
+            # (2) mejor por eficiencia: menos pasos para alcanzar 80%
+            v80 = int(self._views_to_80[env_idx])
+            if 0 <= v80 < self._best_views80:
+                self._best_views80 = v80
+                self._save_best_views80_episode(env_idx, cov, v80)
 
         # Limpiar buffer de acumulación y todos los contadores por episodio
         for env_idx in env_ids:
@@ -1714,4 +1779,5 @@ class NbvPpoEnv(DirectRLEnv):
                 len(self.cfg.milestone_thresholds), dtype=bool)
             self._ep_step_clouds[env_idx] = []
             self._ep_pos_indices[env_idx] = []
+            self._ep_cov_curve[env_idx]   = []
             self._visited_positions[env_idx] = set()

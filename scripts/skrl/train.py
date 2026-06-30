@@ -44,6 +44,12 @@ parser.add_argument("--domain-randomization", action="store_true", default=False
 parser.add_argument("--run-name", type=str, default=None,
                     help="Nombre del directorio de logs bajo logs/skrl/ (ej. PPOv3). "
                          "Sobreescribe agent_cfg['experiment']['directory'].")
+parser.add_argument("--max-movements", type=int, default=None,
+                    help="Sobreescribe env_cfg.max_movements (presupuesto de vistas por episodio). "
+                         "PPOv5 usa 12 para que la selección de vistas genere advantage.")
+parser.add_argument("--realistic-fov", action="store_true", default=False,
+                    help="Recorta el FOV del raycaster al sensor real Seyond Hummingbird D1 "
+                         "(140° H × 100° V) en vez de los 360°×90° históricos. Sim2real + más señal.")
 parser.add_argument("--export_io_descriptors", action="store_true", default=False, help="Export IO descriptors.")
 parser.add_argument(
     "--ml_framework",
@@ -145,6 +151,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if args_cli.run_name:
         agent_cfg["agent"]["experiment"]["directory"] = args_cli.run_name
         print(f"[INFO] Run name overridden: logs/skrl/{args_cli.run_name}/")
+    if args_cli.max_movements is not None:
+        env_cfg.max_movements = args_cli.max_movements
+        print(f"[INFO] max_movements overridden: {args_cli.max_movements} vistas/episodio")
+    if args_cli.realistic_fov:
+        env_cfg.use_realistic_fov = True
+        env_cfg.apply_realistic_fov()
+        print("[INFO] FOV realista (Hummingbird D1): horizontal 140° × vertical 100°, res 0.55°")
 
     # check for invalid combination of CPU device with distributed training
     if args_cli.distributed and args_cli.device is not None and "cpu" in args_cli.device:

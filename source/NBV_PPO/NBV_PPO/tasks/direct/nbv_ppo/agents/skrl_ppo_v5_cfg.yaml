@@ -1,0 +1,81 @@
+seed: 42
+
+# ============================================================================
+# PPOv5 — ataca la CAUSA RAÍZ: no había señal de aprendizaje (advantages ≈ 0).
+# Diagnóstico PPOv4-entropy: policy_loss ≈ 0, std congelada en 1.0, reward
+# cayendo (18→12.6). Con advantages ≈ 0 el bonus de entropía era el único
+# gradiente → inflaba la std y degradaba la política.
+# CAMBIOS vs PPOv4 (skrl_ppo_cfg.yaml):
+#   - entropy_loss_scale: 0.0  (el bonus solo perjudicaba sin señal de reward)
+# Se acompaña de --max-movements 12 (presupuesto apretado) para que la
+# selección de vistas SÍ genere advantage. Lanzar con:
+#   --agent skrl_ppo_v5_cfg_entry_point --max-movements 12
+# Conserva el fix de estabilidad: LR 1e-4 fijo + kl_threshold 0.02 + value_scale 1.0.
+# ============================================================================
+
+models:
+  separate: False
+  policy:
+    class: GaussianMixin
+    clip_actions: False
+    clip_log_std: True
+    min_log_std: -20.0
+    max_log_std: 2.0
+    initial_log_std: 0.0
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS
+  value:
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ONE
+
+
+memory:
+  class: RandomMemory
+  memory_size: -1
+
+
+agent:
+  class: PPO
+  rollouts: 32
+  learning_epochs: 5
+  mini_batches: 4
+  discount_factor: 0.99
+  lambda: 0.95
+  learning_rate: 1.0e-04
+  learning_rate_scheduler: null
+  state_preprocessor: RunningStandardScaler
+  state_preprocessor_kwargs: null
+  value_preprocessor: RunningStandardScaler
+  value_preprocessor_kwargs: null
+  random_timesteps: 0
+  learning_starts: 0
+  grad_norm_clip: 1.0
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: True
+  entropy_loss_scale: 0.0      # PPOv5: sin señal de reward, el bonus solo inflaba la std
+  value_loss_scale: 1.0
+  kl_threshold: 0.02
+  rewards_shaper_scale: 0.1
+  time_limit_bootstrap: False
+  experiment:
+    directory: "PPOv5"
+    experiment_name: ""
+    write_interval: 32
+    checkpoint_interval: 1000
+
+
+trainer:
+  class: SequentialTrainer
+  timesteps: 500000
+  environment_info: log

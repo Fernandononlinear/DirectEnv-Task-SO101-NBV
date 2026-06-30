@@ -19,6 +19,10 @@ gym.register(
     kwargs={
         "env_cfg_entry_point": f"{__name__}.nbv_ppo_env_cfg:NbvPpoEnvCfg",
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
+        # Config reproducible de PPOv3 (lanzar con --agent skrl_ppo_v3_cfg_entry_point)
+        "skrl_ppo_v3_cfg_entry_point": f"{agents.__name__}:skrl_ppo_v3_cfg.yaml",
+        # PPOv5: entropy=0.0 + presupuesto apretado (--max-movements 12) para generar señal
+        "skrl_ppo_v5_cfg_entry_point": f"{agents.__name__}:skrl_ppo_v5_cfg.yaml",
     },
 )
 

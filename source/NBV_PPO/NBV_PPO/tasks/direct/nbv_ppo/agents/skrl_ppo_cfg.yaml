@@ -41,14 +41,24 @@ memory:
 agent:
   class: PPO
   rollouts: 32
-  learning_epochs: 8
-  mini_batches: 8
+  # Batch = num_envs * rollouts. Con num_envs=4 → 128 (chico y ruidoso).
+  # RECOMENDADO: subir a --num_envs 8/16 → batch 256/512 (KL/ventajas menos ruidosas,
+  # la palanca #1 de estabilidad). Si la GPU/octree lo permite, hazlo antes de tunear más.
+  # Menos epochs/minibatches para no sobre-ajustar 64 pasos de gradiente por update.
+  learning_epochs: 5          # antes 8
+  mini_batches: 4             # antes 8 → ahora 32 muestras/minibatch (KL menos ruidosa)
   discount_factor: 0.99
   lambda: 0.95
-  learning_rate: 2.5e-04
-  learning_rate_scheduler: KLAdaptiveLR
-  learning_rate_scheduler_kwargs:
-    kl_threshold: 0.016
+  learning_rate: 1.0e-04      # antes 3.0e-04 — el run PPOv3-entropy divergió a NaN (step 13728)
+  # HISTORIAL de fallos:
+  #   - KLAdaptiveLR  → colapsaba el LR al piso (KL ruidosa, batch chico). PPOv3.
+  #   - LR 3e-4 fijo, sin freno → divergencia a NaN. PPOv3-entropy.
+  # FIX: LR bajo fijo + freno de KL vía early-stop (kl_threshold abajo), que aborta
+  # el update si la política se mueve demasiado, sin colapsar el LR.
+  learning_rate_scheduler: null
+  # learning_rate_scheduler: KLAdaptiveLR
+  # learning_rate_scheduler_kwargs:
+  #   kl_threshold: 0.016
   state_preprocessor: RunningStandardScaler
   state_preprocessor_kwargs: null
   value_preprocessor: RunningStandardScaler
@@ -59,9 +69,9 @@ agent:
   ratio_clip: 0.2
   value_clip: 0.2
   clip_predicted_values: True
-  entropy_loss_scale: 0.0
-  value_loss_scale: 2.0
-  kl_threshold: 0.0
+  entropy_loss_scale: 0.005   # antes 0.0 — evita colapso prematuro a política determinista
+  value_loss_scale: 1.0       # antes 2.0 — 2.0 amplificaba picos del value loss → gradientes grandes
+  kl_threshold: 0.02          # antes 0.0 (desactivado) — early-stop del update si KL > 0.02 (anti-divergencia)
   rewards_shaper_scale: 0.1
   time_limit_bootstrap: False
   # logging and checkpoint

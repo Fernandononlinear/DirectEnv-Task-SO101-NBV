@@ -140,6 +140,34 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     dr_voxel_size: float         = 0.02
     """Voxel size (m) para deduplicar GT clouds del dataset (= coverage_delta)."""
 
+    # ── Sim2Real: FOV del sensor real (Seyond Hummingbird D1) ─────────────── #
+    use_realistic_fov: bool = False
+    """Si True, recorta el FOV del raycaster para igualar al Seyond Hummingbird D1
+    (flash LiDAR real a desplegar): 140° H × 100° V. Default False = 360°×90°
+    histórico (PPOv1-5). Activar para A/B test sim2real (--realistic-fov).
+    Motivo: con 360° una sola pose ve toda la planta → advantages≈0; a 140° la
+    selección de vista importa. Ver memoria project_lidar_sim_real_mismatch."""
+    realistic_horizontal_fov_range = (-70.0, 70.0)   # 140° H — Hummingbird D1
+    realistic_vertical_fov_range   = (-50.0, 50.0)   # 100° V — Hummingbird D1
+    realistic_horizontal_res       = 0.55            # 0.55° — Hummingbird D1
+    # max_distance se deja en 10 m (el D1 ve 0.01–50 m; el real es más generoso).
+
+    def apply_realistic_fov(self):
+        """Recorta el FOV del raycaster al del Hummingbird D1 si use_realistic_fov.
+        Idempotente: seguro llamarlo desde __post_init__ y/o desde train.py tras
+        fijar el flag por CLI."""
+        if self.use_realistic_fov:
+            self.sensor_cfg.pattern_cfg.horizontal_fov_range = self.realistic_horizontal_fov_range
+            self.sensor_cfg.pattern_cfg.vertical_fov_range   = self.realistic_vertical_fov_range
+            self.sensor_cfg.pattern_cfg.horizontal_res       = self.realistic_horizontal_res
+
+    def __post_init__(self):
+        _super = getattr(super(), "__post_init__", None)
+        if callable(_super):
+            _super()
+        # Si el flag viene activo por default (ej. subclase PPOv6), aplicar aquí.
+        self.apply_realistic_fov()
+
     # Milestones intermedios (bonus único por episodio, guían hacia 97%)
     milestone_thresholds = [0.80, 0.85, 0.90, 0.95]
     rew_scale_milestone  = 2.0    # bonus por cada hito alcanzado
