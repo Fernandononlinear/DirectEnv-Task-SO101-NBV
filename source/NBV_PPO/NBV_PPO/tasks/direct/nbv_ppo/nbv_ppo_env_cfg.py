@@ -180,6 +180,16 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     rew_scale_efficiency =  8.0   # bonus escalado por pasos restantes (incentiva velocidad)
     rew_scale_timeout    = -2.0   # penalidad si agota max_movements sin éxito
     rew_scale_revisit    = -1.0   # penalidad por visitar una posición ya visitada este episodio
+
+    # ── PPOv7: reward shaping de IG marginal ──────────────────────────────── #
+    # Ataca el cuello de botella real (advantages chicos, std congelada en PPOv3-v6):
+    # penaliza vistas de bajo information-gain para que elegir una vista informativa
+    # sea ESTRICTAMENTE mejor que una pobre → aparece variance en los advantages.
+    # Default False = reward histórico (totalmente revertible). Activar con --marginal-ig.
+    use_marginal_ig_reward: bool = False
+    ig_low_threshold: float = 0.02   # Δcoverage bajo el cual la vista se considera "pobre"
+    rew_scale_low_ig: float = -1.5   # penalización, escalada por el déficit (0 en el umbral, máx si Δ=0)
+
     # legacy (mantenidos para no romper código existente)
     rew_scale_points  = 0.0
     rew_scale_classes = 0.0

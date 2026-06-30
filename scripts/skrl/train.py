@@ -50,6 +50,12 @@ parser.add_argument("--max-movements", type=int, default=None,
 parser.add_argument("--realistic-fov", action="store_true", default=False,
                     help="Recorta el FOV del raycaster al sensor real Seyond Hummingbird D1 "
                          "(140° H × 100° V) en vez de los 360°×90° históricos. Sim2real + más señal.")
+parser.add_argument("--marginal-ig", action="store_true", default=False,
+                    help="PPOv7: activa el reward shaping de IG marginal (penaliza vistas de bajo "
+                         "information-gain) para crear variance en los advantages.")
+parser.add_argument("--cylinder-radius", type=float, default=None,
+                    help="PPOv7: sobreescribe nbv_cylinder_radius (default 2.0 m). Acercar el "
+                         "viewpoint (ej. 1.0) hace que cada vista capture más y la elección pese más.")
 parser.add_argument("--export_io_descriptors", action="store_true", default=False, help="Export IO descriptors.")
 parser.add_argument(
     "--ml_framework",
@@ -158,6 +164,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.use_realistic_fov = True
         env_cfg.apply_realistic_fov()
         print("[INFO] FOV realista (Hummingbird D1): horizontal 140° × vertical 100°, res 0.55°")
+    if args_cli.marginal_ig:
+        env_cfg.use_marginal_ig_reward = True
+        print(f"[INFO] PPOv7: reward IG marginal activo (umbral Δ={env_cfg.ig_low_threshold}, "
+              f"penalización={env_cfg.rew_scale_low_ig})")
+    if args_cli.cylinder_radius is not None:
+        env_cfg.nbv_cylinder_radius = args_cli.cylinder_radius
+        print(f"[INFO] PPOv7: nbv_cylinder_radius override → {args_cli.cylinder_radius} m")
 
     # check for invalid combination of CPU device with distributed training
     if args_cli.distributed and args_cli.device is not None and "cpu" in args_cli.device:

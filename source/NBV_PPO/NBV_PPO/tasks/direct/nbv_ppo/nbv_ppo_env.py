@@ -1453,6 +1453,13 @@ class NbvPpoEnv(DirectRLEnv):
 
             rewards[env_idx] += delta * self.cfg.rew_scale_coverage
 
+            # PPOv7: penalización de IG marginal bajo. Hace que una vista pobre
+            # (Δcoverage < umbral) sea estrictamente peor que una informativa →
+            # crea variance en los advantages (cuello de botella de PPOv3-v6).
+            if self.cfg.use_marginal_ig_reward and delta < self.cfg.ig_low_threshold:
+                shortfall = (self.cfg.ig_low_threshold - delta) / self.cfg.ig_low_threshold
+                rewards[env_idx] += self.cfg.rew_scale_low_ig * float(shortfall)
+
             # Octree frontier reward: canal 6 = "others" (incertidumbre)
             frontier = float(self._last_obs_hist[env_idx, :, 6].mean())
             delta_frontier = float(frontier - self._prev_frontier[env_idx])
