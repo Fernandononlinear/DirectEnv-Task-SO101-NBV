@@ -1,0 +1,90 @@
+seed: 42
+
+# ============================================================================
+# PPOv9 — REDISEÑO de parametrización: política CATEGÓRICA (softmax) en vez de
+# Gaussiana continua + argmax. Ataca la causa raíz estructural del gradiente
+# plano / std congelada en 1.000 desde PPOv3 (ver bitácora sección 11):
+#   - PPOv1-8: action_space Box(432) + GaussianMixin → muestrea a∈ℝ⁴³² y hace
+#     argmax. El argmax aplana el gradiente (muchas μ → misma acción → advantage
+#     sin variance) y la std vive sobre el vector pre-argmax, desacoplada de la
+#     decisión → nunca se mueve. Ni entropía (v4), ni presupuesto (v5), ni reward
+#     shaping (v7), ni entropía-con-señal (v8) la descongelaron limpio.
+#   - PPOv9: action_space Discrete(432) + CategoricalMixin → la red produce
+#     LOGITS sobre los 432 candidatos; la política ES un softmax P(candidato).
+#     La exploración se controla por la ENTROPÍA de la categórica (bien
+#     comportada, actúa sobre la decisión real). NO hay log_std.
+#
+# CAMBIO vs PPOv8: policy GaussianMixin → CategoricalMixin; entropy 0.003 → 0.01
+# (valor estándar de PPO discreto). Todo lo demás idéntico. Lanzar como PPOv8
+# pero con el task categórico:
+#   --task Template-Nbv-PpoCat-Direct-v0 --agent skrl_ppo_v9_cfg_entry_point \
+#   --max-movements 12 --realistic-fov --marginal-ig --cylinder-radius 1.0 \
+#   --run-name PPOv9
+#
+# REVERT: volver al task Gaussiano Template-Nbv-Ppo-Direct-v0 + agente v8.
+# Sin masking de visitados (lo maneja rew_scale_revisit=-1.0 como máscara suave);
+# masking duro = PPOv10 si la categórica ayuda pero quedan revisitas.
+# ============================================================================
+
+models:
+  separate: False
+  policy:
+    class: CategoricalMixin
+    unnormalized_log_prob: True    # la red emite logits (no probabilidades ya normalizadas)
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS                # dimensionado a Discrete(432) → 432 logits
+  value:
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ONE
+
+
+memory:
+  class: RandomMemory
+  memory_size: -1
+
+
+agent:
+  class: PPO
+  rollouts: 32
+  learning_epochs: 5
+  mini_batches: 4
+  discount_factor: 0.99
+  lambda: 0.95
+  learning_rate: 1.0e-04
+  learning_rate_scheduler: null
+  state_preprocessor: RunningStandardScaler
+  state_preprocessor_kwargs: null
+  value_preprocessor: RunningStandardScaler
+  value_preprocessor_kwargs: null
+  random_timesteps: 0
+  learning_starts: 0
+  grad_norm_clip: 1.0
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: True
+  entropy_loss_scale: 0.01     # PPOv9: entropía de la categórica = palanca de exploración REAL
+  value_loss_scale: 1.0
+  kl_threshold: 0.02
+  rewards_shaper_scale: 0.1
+  time_limit_bootstrap: False
+  experiment:
+    directory: "PPOv9"
+    experiment_name: ""
+    write_interval: 32
+    checkpoint_interval: 1000
+
+
+trainer:
+  class: SequentialTrainer
+  timesteps: 500000
+  environment_info: log

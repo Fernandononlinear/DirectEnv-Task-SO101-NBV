@@ -200,3 +200,17 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
 class NbvDdqnEnvCfg(NbvPpoEnvCfg):
     """DDQN variant: discrete action space (selects one of 432 candidates directly)."""
     action_space = _gym.spaces.Discrete(432)
+
+
+@configclass
+class NbvPpoCatEnvCfg(NbvPpoEnvCfg):
+    """PPOv9 — política Categórica: action space DISCRETO (elige 1 de 432 candidatos).
+
+    Corrige el mismatch de parametrización de PPOv1-8: allí la política era una
+    Gaussiana continua de 432-D + argmax (el argmax aplana el gradiente y
+    desacopla la std → congelada en 1.000 desde PPOv3). Con Discrete(432) +
+    CategoricalMixin la política produce directamente P(candidato) (softmax) y la
+    exploración se controla por la ENTROPÍA de esa categórica (bien comportada),
+    no por una std fantasma. Hereda todo lo demás de NbvPpoEnvCfg (obs 3456,
+    rewards, DR, FOV realista, marginal-IG, radio). Ver bitácora sección 11-12."""
+    action_space = _gym.spaces.Discrete(432)

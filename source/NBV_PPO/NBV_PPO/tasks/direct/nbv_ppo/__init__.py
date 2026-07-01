@@ -29,6 +29,17 @@ gym.register(
 )
 
 gym.register(
+    id="Template-Nbv-PpoCat-Direct-v0",
+    entry_point=f"{__name__}.nbv_ppo_env:NbvPpoEnv",
+    disable_env_checker=True,
+    kwargs={
+        # PPOv9: política Categórica (softmax) sobre action_space Discrete(432).
+        "env_cfg_entry_point": f"{__name__}.nbv_ppo_env_cfg:NbvPpoCatEnvCfg",
+        "skrl_ppo_v9_cfg_entry_point": f"{agents.__name__}:skrl_ppo_v9_cfg.yaml",
+    },
+)
+
+gym.register(
     id="Template-Nbv-Ddpg-Direct-v0",
     entry_point=f"{__name__}.nbv_ppo_env:NbvPpoEnv",
     disable_env_checker=True,

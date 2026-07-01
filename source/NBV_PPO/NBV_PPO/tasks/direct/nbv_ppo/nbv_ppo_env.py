@@ -625,10 +625,13 @@ class NbvPpoEnv(DirectRLEnv):
         self.movement_count_buf += 1
 
     def _apply_action(self) -> None:
-        # Discrete (DDQN): actions shape=(num_envs,) — already an index
-        # Continuous (PPO/DDPG): actions shape=(num_envs, 360) — take argmax
+        # Discrete DDQN:            actions shape=(num_envs,)      → índice directo
+        # Categórico PPOv9:         actions shape=(num_envs, 1)    → squeeze a índice
+        # Continuo Gaussiano PPO:   actions shape=(num_envs, 432)  → argmax del vector
         if self.actions.dim() == 1:
             idx = self.actions.long()
+        elif self.actions.shape[-1] == 1:
+            idx = self.actions.long().squeeze(-1)
         else:
             idx = torch.argmax(self.actions, dim=-1)
 
