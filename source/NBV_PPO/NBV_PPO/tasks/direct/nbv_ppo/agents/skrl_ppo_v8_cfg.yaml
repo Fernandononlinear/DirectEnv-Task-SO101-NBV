@@ -1,0 +1,93 @@
+seed: 42
+
+# ============================================================================
+# PPOv8 — ataca la CAUSA RAÍZ persistente desde PPOv3: Policy Std CONGELADA en
+# 1.000 (cero exploración). Todas las mejoras de v6/v7 vinieron del drift de la
+# MEDIA, nunca de explorar. Sin variance en la política, PPO colapsa al proxy
+# más fácil de subir → en PPOv7 el reward subió (5.3→8.45) pero las métricas de
+# vista temprana REGRESARON al baseline tras el pico (~300-350k). Divergencia
+# proxy↔objetivo clásica por falta de exploración.
+#
+# CAMBIO ÚNICO vs PPOv7 (skrl_ppo_v5_cfg.yaml + flags):
+#   - entropy_loss_scale: 0.0 → 0.003   (descongela la std)
+#
+# Por qué ahora SÍ y en v5 NO: v5 mató la entropía porque SIN señal de reward el
+# bonus era el único gradiente → inflaba la std y degradaba la política (colapso
+# PPOv4 con 0.005). PPOv7 demostró que YA HAY señal (reward sube limpio) → ahora
+# la entropía tiene contrapeso: el policy-gradient exploita mientras la entropía
+# explora. 0.003 < 0.005 (el valor que colapsó sin señal) por prudencia.
+#
+# Se conservan los guardas de estabilidad: LR 1e-4 fijo + kl_threshold 0.02
+# (early-stop anti-divergencia). Lanzar EXACTAMENTE como PPOv7:
+#   --agent skrl_ppo_v8_cfg_entry_point --max-movements 12 \
+#   --realistic-fov --marginal-ig --cylinder-radius 1.0 --run-name PPOv8
+#
+# REVERT: si la std se dispara / reward cae → volver a entropy 0.0 (= PPOv7).
+# ============================================================================
+
+models:
+  separate: False
+  policy:
+    class: GaussianMixin
+    clip_actions: False
+    clip_log_std: True
+    min_log_std: -20.0
+    max_log_std: 2.0
+    initial_log_std: 0.0
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS
+  value:
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ONE
+
+
+memory:
+  class: RandomMemory
+  memory_size: -1
+
+
+agent:
+  class: PPO
+  rollouts: 32
+  learning_epochs: 5
+  mini_batches: 4
+  discount_factor: 0.99
+  lambda: 0.95
+  learning_rate: 1.0e-04
+  learning_rate_scheduler: null
+  state_preprocessor: RunningStandardScaler
+  state_preprocessor_kwargs: null
+  value_preprocessor: RunningStandardScaler
+  value_preprocessor_kwargs: null
+  random_timesteps: 0
+  learning_starts: 0
+  grad_norm_clip: 1.0
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: True
+  entropy_loss_scale: 0.003    # PPOv8: descongela la std (v7=0.0). <0.005 que colapsó sin señal.
+  value_loss_scale: 1.0
+  kl_threshold: 0.02
+  rewards_shaper_scale: 0.1
+  time_limit_bootstrap: False
+  experiment:
+    directory: "PPOv8"
+    experiment_name: ""
+    write_interval: 32
+    checkpoint_interval: 1000
+
+
+trainer:
+  class: SequentialTrainer
+  timesteps: 500000
+  environment_info: log

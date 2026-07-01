@@ -23,6 +23,8 @@ gym.register(
         "skrl_ppo_v3_cfg_entry_point": f"{agents.__name__}:skrl_ppo_v3_cfg.yaml",
         # PPOv5: entropy=0.0 + presupuesto apretado (--max-movements 12) para generar señal
         "skrl_ppo_v5_cfg_entry_point": f"{agents.__name__}:skrl_ppo_v5_cfg.yaml",
+        # PPOv8: = PPOv7 + entropy=0.003 (descongela la Policy Std, causa raíz desde v3)
+        "skrl_ppo_v8_cfg_entry_point": f"{agents.__name__}:skrl_ppo_v8_cfg.yaml",
     },
 )
 
