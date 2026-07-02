@@ -625,9 +625,13 @@ class NbvPpoEnv(DirectRLEnv):
         self.movement_count_buf += 1
 
     def _apply_action(self) -> None:
-        # Discrete DDQN:            actions shape=(num_envs,)      → índice directo
-        # Categórico PPOv9:         actions shape=(num_envs, 1)    → squeeze a índice
-        # Continuo Gaussiano PPO:   actions shape=(num_envs, 432)  → argmax del vector
+        # DDQN y Categórico PPOv9:  actions shape=(num_envs, 1)   → squeeze al índice
+        #   (skrl DQN/DDQN retorna argmax(Q, dim=1, keepdim=True); CategoricalMixin
+        #    retorna sample().unsqueeze(-1) → ambos (num_envs, 1)).
+        # Continuo Gaussiano PPO:   actions shape=(num_envs, 432) → argmax del vector.
+        # dim()==1 (num_envs,) es un caso defensivo por si el wrapper hace squeeze.
+        # NOTA: antes del commit 301bfbe faltaba la rama (num_envs,1) → el DDQN caía
+        # en el argmax de un eje de tamaño 1 y elegía SIEMPRE el índice 0 (bug).
         if self.actions.dim() == 1:
             idx = self.actions.long()
         elif self.actions.shape[-1] == 1:
