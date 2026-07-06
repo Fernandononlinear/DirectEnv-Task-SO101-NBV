@@ -1,0 +1,92 @@
+seed: 42
+
+# ============================================================================
+# DDQN v3 — baseline value-based ESTABILIZADO. DDQN v2 (skrl_ddqn_v2_cfg) ya
+# APRENDE (arreglado el bug idx-0 en 301bfbe: coverage 0.945 ~100k), pero es
+# INESTABLE: pico ~100k y luego se degrada (reward +5.24 → −5.07, views_to_80
+# 5.69 → 6.55). La degradación coincide con dos gatillos:
+#   (1) epsilon → 0.05 a los 200k: deja de explorar y EXPLOTA una Q sobreestimada.
+#   (2) tríada mortal de DQN (aprox+bootstrap+off-policy) sobre 432 acciones
+#       discretas → Q-targets divergen sin freno.
+#
+# OBJETIVO v3: NO ganarle a PPOv9 (4.47) — value-based sobre 432 acciones es
+# intrínsecamente más frágil que el policy-gradient categórico. La meta es un
+# baseline value-based ESTABLE (aunque quede ~5.7 views) que pierda LIMPIO
+# contra PPOv9 → cierra el hueco "colapsó por mal tuning, no por ser value-based".
+#
+# CAMBIOS vs v2 (todos anti-inestabilidad):
+#   - learning_rate: 3.0e-04 → 1.0e-04   (frena la divergencia de Q; el pico se
+#     correrá de ~100k a ~300k, aún dentro del presupuesto de 500k).
+#   - exploration: final_epsilon 0.05 → 0.10 y timesteps 200000 → 350000
+#     (nunca deja de explorar del todo → no se lockea en Q sobreestimada).
+#   - polyak: 0.005 → 0.002              (target aún más suave = bootstrap estable).
+#   - target_update_interval: 25 (se mantiene) + rewards_shaper_scale: 0.1 (se mantiene).
+#
+# Lanzar con LOS MISMOS flags que PPOv9/DDQNv2 (comparación peras-con-peras):
+#   --task Template-Nbv-Ddqn-Direct-v0 --algorithm DDQN \
+#   --agent skrl_ddqn_v3_cfg_entry_point --max-movements 12 \
+#   --realistic-fov --marginal-ig --cylinder-radius 1.0 \
+#   --domain-randomization --run-name DDQNv3        # <-- ¡DR OBLIGATORIO!
+# IMPORTANTE: PPOv9 y DDQNv2 entrenaron con --domain-randomization (100 plantas
+# procedurales). SIN ese flag la tarea es 1 sola planta → MÁS FÁCIL y NO comparable.
+# El primer run de v3 (2026-07-04, dir archivado *_noDR_INVALID) omitió DR por error.
+# ============================================================================
+
+models:
+  separate: True
+  q_network:  # 432 Q-values, uno por candidato
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS
+  target_q_network:
+    class: DeterministicMixin
+    clip_actions: False
+    network:
+      - name: net
+        input: OBSERVATIONS
+        layers: [512, 256, 128]
+        activations: elu
+    output: ACTIONS
+
+
+memory:
+  class: RandomMemory
+  memory_size: 15000
+
+
+agent:
+  class: DDQN
+  gradient_steps: 1
+  batch_size: 256
+  discount_factor: 0.99
+  polyak: 0.002                    # v3: antes 0.005 (target más suave = bootstrap estable)
+  learning_rate: 1.0e-04           # v3: antes 3.0e-04 (frena divergencia de Q)
+  learning_rate_scheduler: null
+  learning_rate_scheduler_kwargs: null
+  state_preprocessor: RunningStandardScaler
+  state_preprocessor_kwargs: null
+  random_timesteps: 1000
+  learning_starts: 1000
+  update_interval: 1
+  target_update_interval: 25
+  rewards_shaper_scale: 0.1
+  exploration:
+    initial_epsilon: 1.0
+    final_epsilon: 0.10            # v3: antes 0.05 (nunca deja de explorar del todo)
+    timesteps: 350000             # v3: antes 200000 (decay más largo)
+  experiment:
+    directory: "DDQNv3"
+    experiment_name: ""
+    write_interval: 200
+    checkpoint_interval: 5000
+
+
+trainer:
+  class: SequentialTrainer
+  timesteps: 500000
+  environment_info: log

@@ -59,5 +59,8 @@ gym.register(
         # DDQN v2: baseline corregido (target_update_interval 25 + reward shaper 0.1)
         # tras arreglar el bug de acción idx-0. Para comparar justo contra PPOv9.
         "skrl_ddqn_v2_cfg_entry_point": f"{agents.__name__}:skrl_ddqn_v2_cfg.yaml",
+        # DDQN v3: v2 estabilizado (LR 1e-4, epsilon floor 0.10/decay 350k, polyak
+        # 0.002) para un baseline value-based SIN colapso que pierda limpio vs PPOv9.
+        "skrl_ddqn_v3_cfg_entry_point": f"{agents.__name__}:skrl_ddqn_v3_cfg.yaml",
     },
 )
