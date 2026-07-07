@@ -51,6 +51,12 @@ parser.add_argument("--cylinder-radius", type=float, default=None,
                     help="Sobreescribe nbv_cylinder_radius.")
 parser.add_argument("--domain-randomization", action="store_true", default=False,
                     help="Evaluar con DR (100 plantas procedurales) — igual que en entrenamiento.")
+parser.add_argument("--stochastic", action="store_true", default=False,
+                    help="PPO categórico: MUESTREAR de la Categorical (modo desplegable real) "
+                         "en vez de argmax. Sin efecto en DDQN (siempre greedy argmax(Q)).")
+parser.add_argument("--random-policy", action="store_true", default=False,
+                    help="Baseline: ignora el checkpoint y elige viewpoints uniformemente al azar. "
+                         "Para el A/B NBV-vs-random de la tesis, por la MISMA tubería de eval.")
 parser.add_argument(
     "--use_pretrained_checkpoint",
     action="store_true",
@@ -241,20 +247,32 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
     # set agent to evaluation mode
     runner.agent.set_running_mode("eval")
 
-    # ── EVAL GREEDY (determinista) ────────────────────────────────────────────
-    # DDQN: skrl DDQN.act aplica epsilon-greedy SIEMPRE (no respeta el modo eval)
-    # y con timestep=0 daría epsilon=initial=1.0 → política 100% aleatoria. Con
-    # _exploration_timesteps=0, act() toma la rama `if not self._exploration_timesteps`
-    # → argmax(Q) puro.
-    # PPO categórico: act() muestrea de la Categorical; para greedy hacemos argmax
-    # de los logits (outputs[-1]["net_output"]) en el loop de abajo.
-    # Así el número es el REAL desplegable (determinista) de cada checkpoint.
-    if hasattr(runner.agent, "_exploration_timesteps"):
+    # ── MODO DE EVALUACIÓN ────────────────────────────────────────────────────
+    # Cada algoritmo se evalúa en su modo NATIVO/desplegable, por la MISMA tubería:
+    #   · DDQN  → greedy argmax(Q).  skrl DDQN.act aplica epsilon-greedy SIEMPRE
+    #     (ignora el modo eval); con timestep=0 daría epsilon=1.0 → 100% aleatorio.
+    #     Con _exploration_timesteps=0, act() toma la rama argmax(Q) puro.
+    #   · PPO categórico → con --stochastic MUESTREA de la Categorical (así es como
+    #     se despliega: la diversidad de viewpoints viene del sampling; argmax la
+    #     COLAPSA). Sin --stochastic, argmax de los logits (caso "greedy", que se
+    #     documenta como el modo que NO hay que usar en PPO).
+    #   · --random-policy → baseline uniforme (ignora el checkpoint) para el A/B.
+    _is_ddqn = hasattr(runner.agent, "_exploration_timesteps")
+    if args_cli.random_policy:
+        print("[EVAL] BASELINE ALEATORIO: viewpoints ~ Uniforme(0,432) — checkpoint ignorado")
+        _mode = "random"
+    elif _is_ddqn:
         runner.agent._exploration_timesteps = 0
-        print("[EVAL] Greedy DDQN: _exploration_timesteps=0 → argmax(Q) puro")
+        print("[EVAL] DDQN greedy: _exploration_timesteps=0 → argmax(Q) puro")
+        _mode = "ddqn_greedy"
+    elif args_cli.stochastic:
+        print("[EVAL] PPO estocástico: MUESTREO de la Categorical (modo desplegable)")
+        _mode = "ppo_sample"
     else:
-        print("[EVAL] Greedy PPO: argmax de logits categóricos")
+        print("[EVAL] PPO greedy: argmax de logits categóricos (modo NO desplegable)")
+        _mode = "ppo_argmax"
     EVAL_STEPS = 900   # 4 envs x ~12 pasos → llena el buffer de 200 episodios con margen
+    _n_act = 432       # tamaño del action_space discreto (para el baseline aleatorio)
     # ──────────────────────────────────────────────────────────────────────────
 
     # reset environment
@@ -266,23 +284,31 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
 
         # run everything in inference mode
         with torch.inference_mode():
-            # agent stepping
-            outputs = runner.agent.act(obs, timestep=0, timesteps=0)
-            # - multi-agent (deterministic) actions
-            if hasattr(env, "possible_agents"):
-                actions = {a: outputs[-1][a].get("mean_actions", outputs[0][a]) for a in env.possible_agents}
-            # - single-agent (deterministic) actions
+            if _mode == "random":
+                # Baseline: viewpoints uniformes, sin consultar la red
+                actions = torch.randint(0, _n_act, (obs.shape[0], 1),
+                                        dtype=torch.long, device=obs.device)
             else:
-                last = outputs[-1]
-                if isinstance(last, dict) and "net_output" in last:
-                    # PPO categórico → greedy = argmax de los logits
-                    actions = torch.argmax(last["net_output"], dim=-1, keepdim=True)
-                elif isinstance(last, dict) and "mean_actions" in last:
-                    # PPO gaussiano → media determinista
-                    actions = last["mean_actions"]
-                else:
-                    # DDQN greedy: act() retorna (argmax(Q), None, {}) → outputs[0]
+                # agent stepping
+                outputs = runner.agent.act(obs, timestep=0, timesteps=0)
+                # - multi-agent (deterministic) actions
+                if hasattr(env, "possible_agents"):
+                    actions = {a: outputs[-1][a].get("mean_actions", outputs[0][a]) for a in env.possible_agents}
+                # - single-agent actions (según el modo)
+                elif _mode == "ppo_sample":
+                    # PPO desplegable: la acción muestreada de la Categorical = outputs[0]
                     actions = outputs[0]
+                else:
+                    last = outputs[-1]
+                    if _mode == "ppo_argmax" and isinstance(last, dict) and "net_output" in last:
+                        # PPO categórico → greedy = argmax de los logits (colapsa; ver bitácora)
+                        actions = torch.argmax(last["net_output"], dim=-1, keepdim=True)
+                    elif isinstance(last, dict) and "mean_actions" in last:
+                        # PPO gaussiano → media determinista
+                        actions = last["mean_actions"]
+                    else:
+                        # DDQN greedy: act() retorna (argmax(Q), None, {}) → outputs[0]
+                        actions = outputs[0]
             # env stepping
             obs, _, _, _, _ = env.step(actions)
 
@@ -309,7 +335,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
             except Exception:
                 return float("nan")
         print("\n" + "=" * 60)
-        print(f"  EVAL GREEDY (determinista) — {os.path.basename(resume_path)}")
+        _ckpt = "random-policy" if _mode == "random" else os.path.basename(resume_path)
+        print(f"  EVAL [{_mode}] seed={env_cfg.seed} — {_ckpt}")
         print("=" * 60)
         for k in ["episode/views_to_80", "episode/views_to_90",
                   "episode/coverage_at_termination", "episode/coverage_at_view5",
