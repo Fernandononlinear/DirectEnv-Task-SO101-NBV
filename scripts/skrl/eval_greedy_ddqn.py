@@ -57,6 +57,11 @@ parser.add_argument("--stochastic", action="store_true", default=False,
 parser.add_argument("--random-policy", action="store_true", default=False,
                     help="Baseline: ignora el checkpoint y elige viewpoints uniformemente al azar. "
                          "Para el A/B NBV-vs-random de la tesis, por la MISMA tubería de eval.")
+parser.add_argument("--trajectory", type=str, default=None,
+                    choices=["sweep", "spiral", "rings"],
+                    help="Baseline determinista: sigue una trayectoria fija de viewpoints "
+                         "(sweep=anillo uniforme, spiral=hélice, rings=multi-anillo). Ignora la "
+                         "red → desplegable 1:1 en el robot real. Excluyente con --random-policy.")
 parser.add_argument(
     "--use_pretrained_checkpoint",
     action="store_true",
@@ -82,6 +87,8 @@ parser.add_argument("--real-time", action="store_true", default=False, help="Run
 AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.trajectory is not None and (args_cli.random_policy or args_cli.stochastic):
+    parser.error("--trajectory es excluyente con --random-policy y --stochastic")
 # always enable cameras to record video
 if args_cli.video:
     args_cli.enable_cameras = True
@@ -142,6 +149,25 @@ if args_cli.agent is None:
 else:
     agent_cfg_entry_point = args_cli.agent
     algorithm = agent_cfg_entry_point.split("_cfg")[0].split("skrl_")[-1].lower()
+
+
+def _build_trajectory(name, B, n_az=36, n_h=12):
+    """Secuencia FIJA de índices de candidato (idx = azimuth_idx*n_h + height_idx).
+
+    La malla es theta-major: 432 = 36 azimuts × 12 alturas, cilindro r=2.0m.
+    Deterministas y desplegables 1:1 en el robot real (waypoints geométricos).
+      · sweep : 1 anillo altura media, B azimuts equiespaciados.
+      · spiral: hélice — azimut avanza y la altura sube monótona 0→n_h-1.
+      · rings : 3 alturas × 4 azimuts (cada 90°), ordenado anillo-por-anillo.
+    """
+    idx = lambda a, h: a * n_h + h
+    if name == "sweep":
+        return [idx((k * (n_az // B)) % n_az, n_h // 2) for k in range(B)]
+    if name == "spiral":
+        return [idx((k * (n_az // B)) % n_az, round(k * (n_h - 1) / max(1, B - 1))) for k in range(B)]
+    if name == "rings":
+        return [idx(a, h) for h in [2, n_h // 2, n_h - 2] for a in [0, 9, 18, 27]]
+    raise ValueError(f"trayectoria desconocida: {name}")
 
 
 @hydra_task_config(args_cli.task, agent_cfg_entry_point)
@@ -257,8 +283,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
     #     COLAPSA). Sin --stochastic, argmax de los logits (caso "greedy", que se
     #     documenta como el modo que NO hay que usar en PPO).
     #   · --random-policy → baseline uniforme (ignora el checkpoint) para el A/B.
+    #   · --trajectory → baseline geométrico determinista (sweep/spiral/rings),
+    #     ignora la red; secuencia fija de índices indexada por movement_count_buf.
     _is_ddqn = hasattr(runner.agent, "_exploration_timesteps")
-    if args_cli.random_policy:
+    _traj_seq = None
+    if args_cli.trajectory is not None:
+        _budget = args_cli.max_movements if args_cli.max_movements is not None else 12
+        _traj_list = _build_trajectory(args_cli.trajectory, _budget)
+        _traj_seq = torch.tensor(_traj_list, dtype=torch.long, device=env_cfg.sim.device)
+        print(f"[EVAL] TRAYECTORIA DETERMINISTA '{args_cli.trajectory}' (B={_budget}): "
+              f"{_traj_list} — checkpoint ignorado")
+        _mode = f"traj_{args_cli.trajectory}"
+    elif args_cli.random_policy:
         print("[EVAL] BASELINE ALEATORIO: viewpoints ~ Uniforme(0,432) — checkpoint ignorado")
         _mode = "random"
     elif _is_ddqn:
@@ -284,7 +320,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
 
         # run everything in inference mode
         with torch.inference_mode():
-            if _mode == "random":
+            if _traj_seq is not None:
+                # Baseline geométrico: la vista i del episodio = _traj_seq[i]. El índice i
+                # es movement_count_buf (per-env, 0-based, reseteado dentro de env.step) →
+                # sin off-by-one y robusto a resets escalonados. El módulo es defensivo.
+                mc = env.unwrapped.movement_count_buf
+                actions = _traj_seq.to(mc.device)[mc % _traj_seq.shape[0]].unsqueeze(-1)
+            elif _mode == "random":
                 # Baseline: viewpoints uniformes, sin consultar la red
                 actions = torch.randint(0, _n_act, (obs.shape[0], 1),
                                         dtype=torch.long, device=obs.device)
@@ -335,7 +377,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
             except Exception:
                 return float("nan")
         print("\n" + "=" * 60)
-        _ckpt = "random-policy" if _mode == "random" else os.path.basename(resume_path)
+        if _mode.startswith("traj_"):
+            _ckpt = f"trajectory:{args_cli.trajectory}"
+        elif _mode == "random":
+            _ckpt = "random-policy"
+        else:
+            _ckpt = os.path.basename(resume_path)
         print(f"  EVAL [{_mode}] seed={env_cfg.seed} — {_ckpt}")
         print("=" * 60)
         for k in ["episode/views_to_80", "episode/views_to_90",
