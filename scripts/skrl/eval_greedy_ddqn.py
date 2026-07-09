@@ -394,6 +394,27 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
     except Exception as e:
         print(f"[EVAL] No se pudo leer extras['log']: {e}")
 
+    # Dump curva cobertura-por-vista a CSV
+    try:
+        import csv, os as _os
+        _curves = getattr(env.unwrapped, "_all_cov_curves", None)
+        if _curves:
+            _out_dir = _os.environ.get("CURVE_OUT_DIR", "/tmp/evalcurve")
+            _os.makedirs(_out_dir, exist_ok=True)
+            _seed_tag = str(env_cfg.seed)
+            _csv_path = _os.path.join(_out_dir, f"curve_{_mode}_s{_seed_tag}.csv")
+            with open(_csv_path, "w", newline="") as _f:
+                _w = csv.writer(_f)
+                _w.writerow(["policy", "seed", "episode", "view", "coverage"])
+                for _ep_i, _rec in enumerate(_curves):
+                    for _vi, _cov in enumerate(_rec["curve"]):
+                        _w.writerow([_mode, _seed_tag, _ep_i, _vi + 1, f"{_cov:.6f}"])
+            print(f"[EVAL] Curva cobertura volcada -> {_csv_path} ({len(_curves)} episodios)")
+        else:
+            print("[EVAL] _all_cov_curves vacio o no disponible - sin dump CSV")
+    except Exception as _e:
+        print(f"[EVAL] Error al volcar curva CSV: {_e}")
+
     # close the simulator
     env.close()
 

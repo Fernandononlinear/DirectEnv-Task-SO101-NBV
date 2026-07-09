@@ -159,6 +159,7 @@ class NbvPpoEnv(DirectRLEnv):
         self._ep_pos_indices: list[list] = [[] for _ in range(self.num_envs)]
         # Curva de coverage por vista (para coverage@k y AUC de vista temprana)
         self._ep_cov_curve:   list[list] = [[] for _ in range(self.num_envs)]
+        self._all_cov_curves: list[dict] = []   # persiste curvas de episodios completados para dump post-eval
         self._visited_positions: list[set] = [set() for _ in range(self.num_envs)]
         self._best_episode_cov: float = -1.0
         _ep_root = self.cfg.log_dir if self.cfg.log_dir else "logs/best_episodes"
@@ -905,6 +906,11 @@ class NbvPpoEnv(DirectRLEnv):
              colors_u8[:, 2].astype(np.uint32)
         )
         rgb_f32 = rgb_u32.view(np.float32)  # reinterpret bits, no conversion
+        # Fix shape: padear rgb a 'total' para igualar el padding de pts (rgb=0 en puntos sin retorno LiDAR)
+        if rgb_f32.shape[0] < total:
+            rgb_f32 = np.concatenate([rgb_f32, np.zeros(total - rgb_f32.shape[0], dtype=np.float32)])
+        else:
+            rgb_f32 = rgb_f32[:total]
 
         dt = np.dtype([('x', np.float32), ('y', np.float32), ('z', np.float32),
                        ('rgb', np.float32)])
@@ -1641,6 +1647,7 @@ class NbvPpoEnv(DirectRLEnv):
                     M = max(int(self.cfg.max_movements), len(curve))
                     padded = curve + [final] * (M - len(curve))
                     self._mbuf_auc.append(float(sum(padded[:M]) / M))
+                    self._all_cov_curves.append({"env_idx": env_idx, "curve": list(curve)})
 
         died = success
         return died, time_out
