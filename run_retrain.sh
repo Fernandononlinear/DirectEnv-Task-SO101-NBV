@@ -36,6 +36,11 @@ case "$ALGO" in
     AGENT=skrl_ddqn_v3_cfg_entry_point
     RUNNAME=DDQNv3_octreefix
     ;;
+  ddpg)
+    TASK=Template-Nbv-Ddpg-Direct-v0
+    AGENT=skrl_ddpg_cfg_entry_point
+    RUNNAME=DDPG_octreefix
+    ;;
   *) echo "algo desconocido: $ALGO (usa ppo|ddqn)"; exit 2;;
 esac
 
