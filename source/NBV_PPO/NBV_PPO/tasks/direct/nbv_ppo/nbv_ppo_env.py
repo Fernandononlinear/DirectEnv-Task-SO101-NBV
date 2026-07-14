@@ -366,8 +366,15 @@ class NbvPpoEnv(DirectRLEnv):
         # n_z comes from config (nbv_n_heights); n_theta fills the rest.
         n_z     = self.cfg.nbv_n_heights
         n_theta = int(np.ceil(n / n_z))
-        thetas = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
-        zs     = np.linspace(0.1, self.cfg.nbv_cylinder_height, n_z)
+        arc = float(getattr(self.cfg, "nbv_cylinder_arc", 2 * np.pi))
+        if arc >= 2 * np.pi - 1e-6:
+            # Cilindro completo (comportamiento histórico): sin duplicar 0/2π.
+            thetas = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+        else:
+            # Semicilindro (despliegue): arco parcial centrado en +x (dirección
+            # planta→brazo), extremos incluidos. Con arc=π → 180° frontales.
+            thetas = np.linspace(-arc / 2.0, arc / 2.0, n_theta, endpoint=True)
+        zs     = np.linspace(self.cfg.nbv_cylinder_zmin, self.cfg.nbv_cylinder_height, n_z)
 
         pairs = np.array([[t, z] for t in thetas for z in zs], dtype=np.float32)
         # Trim or pad to exactly n candidates
@@ -1397,6 +1404,9 @@ class NbvPpoEnv(DirectRLEnv):
                     missing += 1
                     continue
                 pts = np.load(gt_path).astype(np.float32)
+                # Escala de despliegue: los .npy están en metros reales (~3 m); se
+                # multiplican por gt_scale para coincidir con la planta USD escalada.
+                pts = pts * self.cfg.gt_scale
                 # Traslación a world frame (env_origin=0 para env_0)
                 pts_world = pts + self._plant_offset
                 # Voxel dedup al mismo δ que coverage_delta para consistencia con GT actual
@@ -1427,7 +1437,7 @@ class NbvPpoEnv(DirectRLEnv):
             self._gt_tree  = KDTree(self._gt_cloud)
             self._gt_n     = 0
             return
-        self._gt_cloud = np.load(gt_path).astype(np.float32)
+        self._gt_cloud = np.load(gt_path).astype(np.float32) * self.cfg.gt_scale
         self._gt_tree  = KDTree(self._gt_cloud)
         self._gt_n     = len(self._gt_cloud)
         print(f"[GT] Cloud cargado: {self._gt_n} pts @ δ={self.cfg.coverage_delta}m desde {gt_path}")

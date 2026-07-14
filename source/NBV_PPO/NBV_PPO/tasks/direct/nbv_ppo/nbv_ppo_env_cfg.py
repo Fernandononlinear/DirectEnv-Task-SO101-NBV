@@ -119,6 +119,9 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     # NBV cylinder parameters  (v2: alturas extendidas a 3.5 m para vistas cenitales)
     nbv_cylinder_radius = 2.0
     nbv_cylinder_height = 3.5   # v1=2.5; ahora supera el ápice del maíz (~2.6 m)
+    nbv_cylinder_zmin   = 0.1   # altura mínima de la grilla (deploy: ~0.02 m)
+    nbv_cylinder_arc    = 6.283185307179586  # arco azimutal (rad). 2π = cilindro completo;
+                                # despliegue = π (semicilindro frontal alcanzable por el SO-ARM100)
     nbv_n_heights = 12          # v1=10; 2 alturas adicionales para vistas cenitales
     nbv_n_positions = 432       # 36 ángulos × 12 alturas
 
@@ -140,6 +143,16 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     dr_voxel_size: float         = 0.02
     """Voxel size (m) para deduplicar GT clouds del dataset (= coverage_delta)."""
 
+    # ── Escala de despliegue (sim2real: planta ~20 cm, cilindro SO-ARM100) ── #
+    deploy_scale: float          = 1.0
+    """Factor de escala global sim→despliegue. 1.0 = escala de sim (planta ~3 m);
+    ~0.063 lleva la planta a ~20 cm para igualar el workspace real del SO-ARM100.
+    El scale del USD es uniforme (misma morfología): NO hay que regenerar el dataset."""
+    gt_scale: float              = 1.0
+    """Factor por el que se multiplican las nubes GT del dataset al cargarlas.
+    Los .npy están en metros reales (~3 m); debe coincidir con deploy_scale para
+    que la cobertura se compute a la misma escala que la planta escalada."""
+
     # ── Sim2Real: FOV del sensor real (Seyond Hummingbird D1) ─────────────── #
     use_realistic_fov: bool = False
     """Si True, recorta el FOV del raycaster para igualar al Seyond Hummingbird D1
@@ -160,6 +173,34 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
             self.sensor_cfg.pattern_cfg.horizontal_fov_range = self.realistic_horizontal_fov_range
             self.sensor_cfg.pattern_cfg.vertical_fov_range   = self.realistic_vertical_fov_range
             self.sensor_cfg.pattern_cfg.horizontal_res       = self.realistic_horizontal_res
+
+    def apply_deploy_scale(self, s: float):
+        """Escala coherente sim→despliegue (planta, cilindro, GT, cobertura, voxel).
+
+        Con s≈0.063 la planta pasa de ~3 m a ~20 cm, y el cilindro de viewpoints se
+        fija a la geometría ALCANZABLE del SO-ARM100 (radio ~0.35 m, alturas ~0.02–0.25 m),
+        NO a un reescalado geométrico del cilindro de sim. Así la política aprende el
+        ratio radio/planta real del robot y transfiere sin readaptación de escala.
+        El dataset NO se regenera: el scale del USD (uniforme) es la misma morfología."""
+        self.deploy_scale = s
+        self.gt_scale      = s
+        self.maiz_cfg.spawn.scale = [s, s, s]
+        # Geometría real del workspace SO-ARM100 (no proporcional al cilindro de sim).
+        self.nbv_cylinder_radius = 0.35
+        self.nbv_cylinder_height = 0.25
+        self.nbv_cylinder_zmin   = 0.02
+        # Semicilindro: el brazo solo alcanza el hemisferio frontal, no orbita 360°.
+        # Se mantienen las 432 posiciones (obs/acción intactos), redistribuidas sobre
+        # 180° → muestreo angular más denso (36 ángulos × 5° × 12 alturas).
+        self.nbv_cylinder_arc    = 3.141592653589793
+        self.sensor_cfg.max_distance = 2.0    # el cilindro de 0.35 m cabe holgado
+        # Cobertura y voxel ANCLADOS a la resolución física del sensor/octree de
+        # despliegue (~3 mm = footprint del LiDAR a 0.35 m ≈ resolución del octree).
+        # NO se escala δ por debajo de eso (ej. 0.02×s=1.26 mm sería sub-resolución
+        # física: exigiría cobertura inalcanzable y rompería views_to_80). La dificultad
+        # realista la aporta el semicilindro (workspace alcanzable), no un δ irreal.
+        self.coverage_delta = 0.003
+        self.dr_voxel_size  = 0.003
 
     def __post_init__(self):
         _super = getattr(super(), "__post_init__", None)

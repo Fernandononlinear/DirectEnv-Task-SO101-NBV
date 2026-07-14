@@ -11,6 +11,11 @@
 set -o pipefail
 
 NUM_ENVS="${1:-4}"
+# Resolución del octree y rango. Default 0.05 m (escala de sim, planta ~3 m).
+# Para despliegue (planta ~20 cm) pasar 0.003 y rango 2.0:
+#   ./run_octomap_supervised.sh 4 0.003 2.0
+RESOLUTION="${2:-0.05}"
+MAXRANGE="${3:-10.0}"
 LOGDIR=/home/fondecyt/NBV/NBV_PPO/logs/octomap_supervisor
 mkdir -p "$LOGDIR"
 rm -f "$LOGDIR/STOP"
@@ -25,7 +30,7 @@ export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 unset FASTRTPS_DEFAULT_PROFILES_FILE
 
-echo "[supervisor] octomap num_envs=$NUM_ENVS  logdir=$LOGDIR" | tee -a "$LOGDIR/supervisor.log"
+echo "[supervisor] octomap num_envs=$NUM_ENVS res=$RESOLUTION max_range=$MAXRANGE logdir=$LOGDIR" | tee -a "$LOGDIR/supervisor.log"
 
 i=0
 while true; do
@@ -35,7 +40,8 @@ while true; do
   echo "[supervisor] $(date '+%H:%M:%S') START run#$i -> $log" | tee -a "$LOGDIR/supervisor.log"
 
   ros2 launch semantic_octomap_ros2 semantic_mapping.launch.py \
-       num_envs:="$NUM_ENVS" rviz:=false > "$log" 2>&1
+       num_envs:="$NUM_ENVS" rviz:=false \
+       resolution:="$RESOLUTION" max_range:="$MAXRANGE" raycast_range:="$MAXRANGE" > "$log" 2>&1
   rc=$?
 
   echo "[supervisor] $(date '+%H:%M:%S') octomap EXITED rc=$rc (run#$i). Últimas líneas:" \

@@ -56,6 +56,10 @@ parser.add_argument("--marginal-ig", action="store_true", default=False,
 parser.add_argument("--cylinder-radius", type=float, default=None,
                     help="PPOv7: sobreescribe nbv_cylinder_radius (default 2.0 m). Acercar el "
                          "viewpoint (ej. 1.0) hace que cada vista capture más y la elección pese más.")
+parser.add_argument("--deploy-scale", type=float, default=None,
+                    help="Sim2real: escala la planta a ~20 cm (ej. 0.063) y fija el cilindro a la "
+                         "geometría real del SO-ARM100 (R=0.35 m, alturas 0.02-0.25 m), GT×scale y "
+                         "coverage/voxel a 0.003 m. Entrena a la escala de despliegue sin regenerar el dataset.")
 parser.add_argument("--export_io_descriptors", action="store_true", default=False, help="Export IO descriptors.")
 parser.add_argument(
     "--ml_framework",
@@ -168,6 +172,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.use_marginal_ig_reward = True
         print(f"[INFO] PPOv7: reward IG marginal activo (umbral Δ={env_cfg.ig_low_threshold}, "
               f"penalización={env_cfg.rew_scale_low_ig})")
+    if args_cli.deploy_scale is not None:
+        env_cfg.apply_deploy_scale(args_cli.deploy_scale)
+        print(f"[INFO] Sim2real: escala de despliegue s={args_cli.deploy_scale} → planta "
+              f"~{args_cli.deploy_scale*3.16*100:.0f} cm, cilindro R={env_cfg.nbv_cylinder_radius} m "
+              f"(z {env_cfg.nbv_cylinder_zmin}-{env_cfg.nbv_cylinder_height} m), "
+              f"gt_scale={env_cfg.gt_scale}, coverage_delta={env_cfg.coverage_delta} m")
     if args_cli.cylinder_radius is not None:
         env_cfg.nbv_cylinder_radius = args_cli.cylinder_radius
         print(f"[INFO] PPOv7: nbv_cylinder_radius override → {args_cli.cylinder_radius} m")
@@ -184,7 +194,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.sim.device = f"cuda:{app_launcher.local_rank}"
     # max iterations for training
     if args_cli.max_iterations:
-        agent_cfg["trainer"]["timesteps"] = args_cli.max_iterations * agent_cfg["agent"]["rollouts"]
+        # PPO (on-policy) escala por rollouts; DDQN/DDPG (off-policy) no tienen esa
+        # clave, así que 1 iteración = 1 timestep.
+        rollouts = agent_cfg["agent"].get("rollouts", 1)
+        agent_cfg["trainer"]["timesteps"] = args_cli.max_iterations * rollouts
     agent_cfg["trainer"]["close_environment_at_exit"] = False
     # configure the ML framework into the global skrl variable
     if args_cli.ml_framework.startswith("jax"):
