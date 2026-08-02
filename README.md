@@ -122,35 +122,43 @@ The NBV loop, at the conceptual level: the sensor captures a cloud, semantic seg
   <img src="docs/images/arquitectura-nbv-drl.png" width="92%" alt="NBV loop: 3D sensor to semantic segmentation to volumetric mapping to DRL agent to motion planner to robotic manipulator, and back to the sensor">
 </p>
 
-And the same loop as implemented here, across the three Python runtimes:
+And the same loop as implemented here. Three mutually incompatible Python runtimes have to cooperate, so the two that Isaac Lab cannot import are spawned as subprocesses and talked to over a binary stdin/stdout protocol:
 
+```mermaid
+flowchart TB
+    subgraph ISAAC["Isaac Lab — Python 3.11"]
+        LIDAR["SO-ARM + RayCaster LiDAR<br/>70 ch, ±45° V, 0.625° H"]
+        AGENT["RL Agent (skrl)<br/>action = next viewpoint index"]
+    end
+
+    subgraph CONDA["conda env 'pointcept' — Python 3.8"]
+        SEG["semantic_seg_proxy.py"]
+        PTV3["Point Transformer v3<br/>6 semantic classes"]
+    end
+
+    subgraph ROS["ROS 2 Jazzy — Python 3.12"]
+        GRLE["getrle_proxy.py"]
+        OCTREE["semantic_octomap_ros2<br/>one Semantic OcTree per env"]
+        RLE["GetRLE service<br/>query_rle"]
+    end
+
+    LIDAR -->|"raw hits (stdin/stdout)"| SEG
+    SEG --> PTV3
+    PTV3 -->|"segmented cloud"| SEG
+    SEG -->|"PointCloud2 via CycloneDDS<br/>/nbv/semantic_pointcloud_i"| OCTREE
+    OCTREE --> RLE
+    AGENT -->|"query 432 viewpoints<br/>(stdin/stdout)"| GRLE
+    GRLE --> RLE
+    RLE -->|"semantic RLE histograms"| GRLE
+    GRLE -->|"obs: 432 x 7 + visited mask"| AGENT
+    AGENT -->|"move to viewpoint"| LIDAR
+
+    style ISAAC fill:#e8f0fe,stroke:#4285f4
+    style CONDA fill:#fef7e0,stroke:#f9ab00
+    style ROS fill:#e6f4ea,stroke:#34a853
 ```
-                         ┌──────────────────────── Isaac Lab (Python 3.11) ───────────────────────┐
-                         │                                                                          │
-                         │   SO-ARM + RayCaster LiDAR (70 ch, ±45° V, 0.625° H)                     │
-                         │              │                                                           │
-                         │              ▼  LiDAR hits                                               │
-                         │   ┌──────────────────────┐      stdin/stdout (binary)                   │
-                         │   │ semantic_seg_proxy.py │◀───────────────────────────┐                │
-                         │   └──────────┬───────────┘                             │                │
-                         │              │ PointCloud2 (segmented)         ┌────────┴──────────┐     │
-                         │              ▼  /nbv/semantic_pointcloud_i     │  PTv3 (conda 3.8) │     │
-                         └──────────────┼──────────────────────────────  └───────────────────┘     │
-                                        │  (CycloneDDS)
-              ┌─────────────────────────▼───────────────────────────────── ROS 2 Jazzy (Py 3.12) ──┐
-              │   semantic_octomap_ros2  ── builds Semantic OcTree per env                           │
-              │            │  service /semantic_octomap_i/query_rle                                  │
-              │            ▼                                                                          │
-              │   ┌──────────────────┐   stdin/stdout (binary)   ┌───────────────────────────────┐  │
-              │   │  GetRLE service  │◀──────────────────────────│ getrle_proxy.py (Py 3.12)     │  │
-              │   └──────────────────┘                           └──────────────┬────────────────┘  │
-              └──────────────────────────────────────────────────────────────── │ ──────────────────┘
-                                                                                 ▼  obs (N_cand × 7 + visited)
-                                                              ┌──────────────────────────────────┐
-                                                              │  RL Agent (skrl: PPO/DDQN/DDPG)   │
-                                                              │  action = next viewpoint index    │
-                                                              └──────────────────────────────────┘
-```
+
+`semantic_seg_proxy.py` and `getrle_proxy.py` are launched by the Isaac Lab env but **execute inside the target runtime** — conda 3.8 and system 3.12 respectively — which is what keeps the numpy/rclpy ABIs from colliding.
 
 ### Pipeline (per step)
 
