@@ -224,14 +224,24 @@ PPO ends the episode with higher coverage and a clearly better return, while DDQ
   <em>Early-view coverage during training. At view 1 both are identical (the first viewpoint carries no information yet); the policies separate from view 3 onwards.</em>
 </p>
 
-### Training curves
+### Training curves — PPO vs DDQN
 
 <p align="center">
-  <img src="docs/images/entrenamiento-recompensas.png" width="88%" alt="Reward curves during training">
+  <img src="docs/images/entrenamiento-retorno.png" width="80%" alt="Accumulated return per episode over 500k steps, PPO versus DDQN">
   <br>
-  <img src="docs/images/entrenamiento-cobertura.png" width="72%" alt="Coverage metrics during training: mean coverage, coverage at termination, and views needed to reach coverage thresholds">
+  <em>Return per episode. PPO converges to ≈ +17 around 100 k steps and holds; DDQN stays well below and drifts negative in the second half of training.</em>
+</p>
+
+<p align="center">
+  <img src="docs/images/entrenamiento-cobertura.png" width="80%" alt="Volumetric coverage during training, PPO versus DDQN, solid line mean coverage and dashed line coverage at termination">
   <br>
-  <em>Coverage at termination rises while the number of views needed to hit the 80 % / 90 % thresholds falls — the agent learns to cover more with fewer moves.</em>
+  <em>Volumetric coverage during training. Solid = mean coverage over the episode, dashed = coverage at termination. Both stay above the 90 % line at termination, but PPO locks in at ≈ 97.5 % from 100 k steps onwards while DDQN peaks near 95 % and decays after ~300 k. On mean coverage the two are far closer (≈ 79 % vs ≈ 76 %) than the return curve suggests.</em>
+</p>
+
+<p align="center">
+  <img src="docs/images/entrenamiento-vistas-necesarias.png" width="72%" alt="Views needed to reach 80% and 90% coverage and ratio of redundant views over training, PPO versus DDQN">
+  <br>
+  <em>What the agent is actually optimizing: views needed to hit 80 % and 90 % coverage, and the fraction of redundant views. PPO settles at ≈ 4.5 / 6.8 views with a near-zero redundancy ratio; DDQN plateaus around ≈ 5.0 / 7.8 and then regresses from ~380 k steps onwards. Because of that late regression the evaluation campaign selects checkpoints by score (<code>best_agent.pt</code> / <code>agent_100000.pt</code>) rather than taking the final one — see <code>eval_sweep.sh</code>.</em>
 </p>
 
 ### Reconstruction quality
