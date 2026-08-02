@@ -1,0 +1,9 @@
+[submodule "external/active-vision"]
+	path = external/active-vision
+	url = https://github.com/Fernando129821093/active-vision.git
+	branch = octree-semantico
+
+[submodule "scripts/Poinnet-Definitivo"]
+	path = scripts/Poinnet-Definitivo
+	url = https://github.com/Fernando129821093/Poinnet-Definitivo.git
+	branch = main
