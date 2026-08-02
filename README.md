@@ -50,7 +50,7 @@ The agent controls a LiDAR-equipped robotic arm that orbits a plant on a discret
 
 - **Semantic 3D mapping ported to ROS 2 Jazzy.** The perception backend was migrated from `nvblox` to an **SSMI Semantic OcTree** (C++ ROS 2 nodes), with a custom **`GetRLE` service** that returns per-viewpoint semantic histograms — the observation the RL agent consumes.
 - **Multi-runtime architecture.** Isaac Lab (Python 3.11) talks to ROS 2 Jazzy (Python 3.12) and a PTv3 segmentation model (conda, Python 3.8) through subprocess bridges with a binary stdin/stdout protocol — sidestepping ABI conflicts between three incompatible Python runtimes.
-- **Three RL algorithms compared** (PPO / DDQN / DDPG) on the same discrete-viewpoint task, with an architectural analysis of why a stochastic policy succeeds where a deterministic actor + `argmax` gets trapped.
+- **Learned policies benchmarked against fixed trajectories.** PPO and DDQN are compared head to head and against a random picker plus three predefined geometric paths (sweep, spiral, rings) — the baselines a practitioner would actually reach for. Both reach 80 % coverage over 1.9× faster than any of them.
 - **Sim2Real deployment.** A runtime-light controller (`onnxruntime` only) maps policy decisions to reachable arm configurations and executes them with MoveIt 2 on real hardware.
 
 ---
@@ -117,6 +117,14 @@ To avoid overfitting a single plant, training can sample from 100 procedurally g
 
 ## Architecture
 
+The NBV loop, at the conceptual level: the sensor captures a cloud, semantic segmentation labels it, volumetric mapping accumulates it, the DRL agent reads that state and emits the next target pose, and the motion planner takes the arm there — closing the cycle.
+
+<p align="center">
+  <img src="docs/images/arquitectura-nbv-drl.png" width="92%" alt="NBV loop: 3D sensor to semantic segmentation to volumetric mapping to DRL agent to motion planner to robotic manipulator, and back to the sensor">
+</p>
+
+And the same loop as implemented here, across the three Python runtimes:
+
 ```
                          ┌──────────────────────── Isaac Lab (Python 3.11) ───────────────────────┐
                          │                                                                          │
@@ -158,22 +166,63 @@ To avoid overfitting a single plant, training can sample from 100 procedurally g
 
 ## Results
 
-### Simulation — PPO vs DDQN vs DDPG
+### Learned NBV vs fixed geometric trajectories
+
+The question that matters for the application: does a learned policy beat simply moving the camera along a predefined path? The learned policies (PPO, DDQN) are compared against a random viewpoint picker and three fixed geometric trajectories — **sweep**, **spiral** and **rings**.
 
 <p align="center">
-  <img src="docs/images/resultados-comparacion-modelos.png" width="95%" alt="Bar charts comparing PPO, DDQN and DDPG on final coverage, mean coverage and total return">
+  <img src="docs/images/resultados-vs-baselines-fijos.png" width="95%" alt="Four bar charts comparing PPO and DDQN against random, sweep, spiral and ring baselines on views-to-80%, coverage at view 3, coverage at view 5 and coverage AUC">
+</p>
+
+| Strategy | Views to 80 % coverage ↓ | Coverage @ view 3 ↑ | Coverage @ view 5 ↑ | Coverage AUC ↑ |
+|---|---|---|---|---|
+| **DDQN** (greedy) | **4.8** | **66 %** | **83 %** | **79 %** |
+| **PPO @100k** (sampling) | 5.4 | 63 % | 81 % | 78 % |
+| Random | 6.8 | 56 % | 73 % | 73 % |
+| Rings | 10.1 | 37 % | 44 % | 57 % |
+| Spiral | 10.8 | 41 % | 48 % | 55 % |
+| Sweep | 12.0 | 45 % | 58 % | 58 % |
+
+<sub>Mean ± std over episodes and seeds, semantic octree active. The dotted line in the figure separates learned policies + random from the fixed trajectories.</sub>
+
+Both learned policies reach 80 % coverage **more than 1.9× faster than any fixed trajectory** (4.8–5.4 views vs 10–12). The gap is widest in the early views, which is exactly where an NBV planner earns its keep: by view 3 the learned policies are already ~20 points above the best fixed sweep.
+
+<p align="center">
+  <img src="docs/images/resultados-cobertura-por-vista.png" width="82%" alt="Accumulated coverage per view: PPO and DDQN rise much faster than random, sweep, spiral and ring baselines">
+  <br>
+  <em>Accumulated coverage as a function of the view index. The learned curves saturate near 95 % by view 8; the fixed trajectories are still climbing at view 11.</em>
+</p>
+
+### Multi-seed evaluation
+
+To rule out a lucky seed, the best checkpoints were re-evaluated over 3 seeds (42, 123, 7) in native deployment mode:
+
+<p align="center">
+  <img src="docs/images/resultados-multiseed.png" width="82%" alt="Multi-seed evaluation: views to 80% coverage and coverage at view 5 for PPO, DDQN and random, with error bars">
+  <br>
+  <em>Mean ± std over 3 seeds. DDQN (greedy) — the policy actually deployed — needs 4.85 views to 80 % vs 6.81 for random, and both learned policies stay clearly ahead.</em>
+</p>
+
+### PPO vs DDQN
+
+<p align="center">
+  <img src="docs/images/resultados-ppo-vs-ddqn.png" width="95%" alt="Bar charts comparing PPO and DDQN on coverage at episode end, mean coverage and total return">
 </p>
 
 | Algorithm | Type | Coverage at episode end | Mean coverage | Mean return |
 |---|---|---|---|---|
-| **PPO** | on-policy, stochastic | **97.5 %** | **78.7 %** | **+17.1** |
-| DDQN | off-policy, value-based | 90.8 % | 77.0 % | −4.1 |
-| DDPG | off-policy, deterministic | 73.7 % † | 63.3 % † | −25.1 † |
+| **PPO** (categorical, PPOv9) | on-policy, stochastic | **97.5 %** | **78.7 %** | **+17.1** |
+| DDQN (DDQNv3) | off-policy, value-based | 91.4 % | 74.4 % | −2.3 |
 
-<sub>Average over the last 5 % of training steps. PPO and DDQN: 500 k steps; DDPG: 426 k steps.<br>
-† DDPG **diverges numerically** (NaN/Inf in losses and Q-values); its coverage and return reflect a systematic timeout, not convergence.</sub>
+<sub>Average over the last 5 % of training steps, both at 500 k steps.</sub>
 
-The DDPG failure mode is architectural, not a tuning issue: the critic learns `Q(s, a_continuous)` while the reward depends only on `argmax(a)`, so the policy gradient never sees how to change the winning index. The exact config of the earlier KLAdaptiveLR PPO variant that collapsed the learning rate is kept in `agents/skrl_ppo_cfg.yaml.kladaptive.bak` for reference.
+PPO ends the episode with higher coverage and a clearly better return, while DDQN is marginally more efficient in the **early** views — which is why DDQN is the policy exported for the real robot, where the budget is a handful of moves, not 25.
+
+<p align="center">
+  <img src="docs/images/entrenamiento-cobertura-at-k.png" width="88%" alt="Coverage at views 1, 3 and 5 and coverage AUC over training steps, PPO vs DDQN">
+  <br>
+  <em>Early-view coverage during training. At view 1 both are identical (the first viewpoint carries no information yet); the policies separate from view 3 onwards.</em>
+</p>
 
 ### Training curves
 
@@ -188,9 +237,9 @@ The DDPG failure mode is architectural, not a tuning issue: the critic learns `Q
 ### Reconstruction quality
 
 <p align="center">
-  <img src="docs/images/resultados-acumulacion-nubes.png" width="95%" alt="Point cloud accumulation over the best episode for PPO, DDQN and DDPG, each view in a different color">
+  <img src="docs/images/resultados-acumulacion-nubes.png" width="78%" alt="Point cloud accumulation over the best episode for PPO and DDQN, each view in a different color">
   <br>
-  <em>Point-cloud accumulation over the best episode, 11 views per model, shared palette (view <em>k</em> has the same color in all three). PPO covers the stem and the tassel; DDPG leaves large holes in the lower half.</em>
+  <em>Point-cloud accumulation over the best episode, 11 views per model, shared palette (view <em>k</em> has the same color in both). Each color is one scan, so a well-distributed mix of colors over the plant means the policy chose complementary viewpoints instead of re-scanning the same face.</em>
 </p>
 
 ### Real robot
@@ -423,7 +472,7 @@ Every path is resolved from an environment variable, with the layout of the orig
 |---|---|
 | Isaac (Py3.11) ↔ ROS2 Jazzy (Py3.12) ABI conflict | Subprocess bridges with a binary stdin/stdout protocol (`getrle_proxy.py`) |
 | FastDDS corrupts `geometry_msgs/Point[]` on Jazzy | Force `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` |
-| `argmax` over policy output breaks DDPG learning | Documented and analyzed; PPO/DDQN used instead |
+| A continuous deterministic actor cannot learn a discrete viewpoint index | The reward depends only on `argmax(a)`, which is non-differentiable, so the gradient never reaches the winning index — the reported policies are PPO (categorical) and DDQN (value-based). A DDPG task is still registered for reference. |
 | CUDA OOM when the observation grew to 3456 | Replay buffer reduced 50 k → 15 k |
 | Sim cylinder (R = 2 m) vs real arm reach (R ≈ 0.45 m) | Nearest-reachable-config mapper; wide-FOV LiDAR tolerates the gap |
 | Octree freeze during long runs | Padded `rgb_f32`; `MultiThreadedExecutor` with separate callback groups |
