@@ -27,12 +27,17 @@ def generate_cylinder_positions(
     n_heights: int = DEFAULT_N_HEIGHTS,
     n_positions: int = DEFAULT_N_POSITIONS,
     plant_offset: np.ndarray = None,
+    arc: float = 2 * np.pi,
+    zmin: float = 0.1,
+    arc_center: float = 0.0,
 ) -> np.ndarray:
     """
     Genera la grilla cilíndrica de candidatos NBV.
 
     Retorna array (n_positions, 3) con coordenadas XYZ en frame de la planta.
-    Mismo algoritmo que NbvPpoEnv._generate_cylinder_positions().
+    Mismo algoritmo que NbvPpoEnv._generate_cylinder_positions() — incluye
+    soporte de SEMICILINDRO (arc<2π, centrado en +x) y zmin, requeridos por
+    el deployment-native (arc=π, zmin=0.02).
 
     Para deployment real: pasar plant_offset = posición de la planta en
     frame world del robot (en metros).
@@ -42,8 +47,13 @@ def generate_cylinder_positions(
 
     n_z     = n_heights
     n_theta = int(np.ceil(n_positions / n_z))
-    thetas  = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
-    zs      = np.linspace(0.1, height_max, n_z)
+    if arc >= 2 * np.pi - 1e-6:
+        # Cilindro completo (histórico): sin duplicar 0/2π.
+        thetas = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
+    else:
+        # Semicilindro (deployment): arco parcial centrado en +x, extremos incluidos.
+        thetas = np.linspace(-arc / 2.0, arc / 2.0, n_theta, endpoint=True)
+    zs      = np.linspace(zmin, height_max, n_z)
 
     pairs = np.array([[t, z] for t in thetas for z in zs], dtype=np.float32)
     if len(pairs) > n_positions:
@@ -55,10 +65,12 @@ def generate_cylinder_positions(
     theta_arr = pairs[:, 0]
     z_arr     = pairs[:, 1]
 
+    # arc_center rota el arco completo (0 = centrado en +x, deployment histórico;
+    # π/2 = centrado en +y, p.ej. para que el semicilindro mire hacia el brazo).
     positions = np.zeros((n_positions, 3), dtype=np.float32)
-    positions[:, 0] = radius * np.cos(theta_arr) + float(plant_offset[0])
-    positions[:, 1] = radius * np.sin(theta_arr) + float(plant_offset[1])
-    positions[:, 2] = z_arr  +                     float(plant_offset[2])
+    positions[:, 0] = radius * np.cos(theta_arr + arc_center) + float(plant_offset[0])
+    positions[:, 1] = radius * np.sin(theta_arr + arc_center) + float(plant_offset[1])
+    positions[:, 2] = z_arr  +                                  float(plant_offset[2])
 
     return positions
 

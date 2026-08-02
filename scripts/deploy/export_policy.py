@@ -60,24 +60,36 @@ def load_checkpoint(path: str) -> dict:
 
 def extract_policy_weights(ckpt: dict) -> dict[str, torch.Tensor]:
     """
-    Extrae los pesos de la red de la política del checkpoint de skrl.
-    skrl guarda el state_dict de cada modelo dentro de 'policy' key.
-    """
-    # skrl PPO guarda: {"policy": OrderedDict, "value": OrderedDict,
-    #                   "state_preprocessor": OrderedDict, ...}
-    if "policy" in ckpt:
-        policy_state = ckpt["policy"]
-    else:
-        # Algunos checkpoints guardan directamente el state_dict
-        policy_state = ckpt
+    Extrae los pesos de la red MLP del checkpoint de skrl.
 
-    # Filtrar solo capas de la red 'net' (ignorar log_std del Gaussian)
+    - PPO (Gaussian):  pesos bajo ckpt["policy"]  (net + log_std_parameter)
+    - DDQN (Q-network): pesos bajo ckpt["q_network"]  (Q-values por acción → argmax)
+
+    Ambos usan el mismo contenedor `net_container.{0,2,4,6}` (Linear-ELU-...-Linear).
+    Renombra a formato Sequential ("0.weight", "0.bias", ...) quitando el prefijo
+    `net_container.` para que encaje en build_policy_network().
+    """
+    if "policy" in ckpt:                 # PPO
+        policy_state = ckpt["policy"]
+        print("  Modelo detectado: PPO (key 'policy')")
+    elif "q_network" in ckpt:            # DDQN / DQN
+        policy_state = ckpt["q_network"]
+        print("  Modelo detectado: DDQN (key 'q_network')")
+    else:
+        policy_state = ckpt              # state_dict directo
+
     net_weights = {}
     for k, v in policy_state.items():
-        if "net" in k or "layers" in k or (k.startswith("0.") or "weight" in k or "bias" in k):
-            # Renombrar a formato Sequential: "0.weight", "0.bias", "2.weight", etc.
-            net_weights[k] = v
-            print(f"  policy weight: {k} → {v.shape}")
+        if not (hasattr(v, "shape")):    # ignorar no-tensores
+            continue
+        if "log_std" in k:               # ignorar log_std del Gaussian (PPO)
+            continue
+        # Normalizar nombre → "0.weight", "2.bias", ... (formato Sequential)
+        name = k.replace("net_container.", "")
+        if "policy_layer" in name or "value_layer" in name:
+            continue
+        net_weights[name] = v
+        print(f"  policy weight: {k} → {name} {tuple(v.shape)}")
 
     return net_weights
 
