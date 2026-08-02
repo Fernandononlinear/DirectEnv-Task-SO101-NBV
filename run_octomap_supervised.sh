@@ -16,7 +16,7 @@ NUM_ENVS="${1:-4}"
 #   ./run_octomap_supervised.sh 4 0.003 2.0
 RESOLUTION="${2:-0.05}"
 MAXRANGE="${3:-10.0}"
-LOGDIR=/home/fondecyt/NBV/NBV_PPO/logs/octomap_supervisor
+LOGDIR=${NBV_ROOT:-$HOME/NBV/NBV_PPO}/logs/octomap_supervisor
 mkdir -p "$LOGDIR"
 rm -f "$LOGDIR/STOP"
 
@@ -25,7 +25,7 @@ ulimit -c unlimited 2>/dev/null || true
 
 # Entorno ROS 2 Jazzy del sistema (NO el rclpy interno de Isaac) + overlay del workspace.
 source /opt/ros/jazzy/setup.bash
-source /home/fondecyt/workspaces/octree/active-vision/install/setup.bash
+source ${NBV_OCTREE_WS:-$HOME/workspaces/octree/active-vision}/install/setup.bash
 export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 unset FASTRTPS_DEFAULT_PROFILES_FILE

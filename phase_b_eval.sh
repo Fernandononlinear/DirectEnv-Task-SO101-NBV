@@ -11,12 +11,12 @@
 #
 # Sin `set -u` (isaaclab.sh usa $ZSH_VERSION).
 
-cd /home/fondecyt/NBV/NBV_PPO
-source /home/fondecyt/anaconda3/etc/profile.d/conda.sh
+cd "${NBV_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+source ${CONDA_ROOT:-$HOME/anaconda3}/etc/profile.d/conda.sh
 conda activate env_isaaclab
 source ./setup_ros_env.sh
 
-ISAAC=/home/fondecyt/IsaacLab/isaaclab.sh
+ISAAC=${ISAACLAB_PATH:-$HOME/IsaacLab}/isaaclab.sh
 SCRIPT=scripts/skrl/eval_greedy_ddqn.py
 COMMON="--enable_cameras --headless --num_envs 4 --max-movements 12 --realistic-fov --marginal-ig --cylinder-radius 1.0 --domain-randomization"
 PPO_TASK=Template-Nbv-PpoCat-Direct-v0;  PPO_AGENT=skrl_ppo_v9_cfg_entry_point

@@ -16,12 +16,12 @@
 ALGO=ddqn
 MAXIT="${1:-}"
 
-cd /home/fondecyt/NBV/NBV_PPO
-source /home/fondecyt/anaconda3/etc/profile.d/conda.sh
+cd "${NBV_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+source ${CONDA_ROOT:-$HOME/anaconda3}/etc/profile.d/conda.sh
 conda activate env_isaaclab
 source ./setup_ros_env.sh
 
-ISAAC=/home/fondecyt/IsaacLab/isaaclab.sh
+ISAAC=${ISAACLAB_PATH:-$HOME/IsaacLab}/isaaclab.sh
 SCRIPT=scripts/skrl/train.py
 
 TASK=Template-Nbv-Ddqn-Direct-v0

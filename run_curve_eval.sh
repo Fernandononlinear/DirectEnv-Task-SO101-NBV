@@ -3,15 +3,15 @@
 # NOTA: sin `set -u` — isaaclab.sh sourcea setup_conda_env.sh que referencia
 # $ZSH_VERSION sin guardas y falla bajo nounset.
 
-cd /home/fondecyt/NBV/NBV_PPO
-source /home/fondecyt/anaconda3/etc/profile.d/conda.sh
+cd "${NBV_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+source ${CONDA_ROOT:-$HOME/anaconda3}/etc/profile.d/conda.sh
 conda activate env_isaaclab
 source ./setup_ros_env.sh
 
 export CURVE_OUT_DIR=/tmp/evalcurve
 mkdir -p "$CURVE_OUT_DIR/logs"
 
-ISAAC=/home/fondecyt/IsaacLab/isaaclab.sh
+ISAAC=${ISAACLAB_PATH:-$HOME/IsaacLab}/isaaclab.sh
 SCRIPT=scripts/skrl/eval_greedy_ddqn.py
 PPO150K=logs/skrl/PPOv9/2026-07-01_17-33-25_ppo_v9_torch/checkpoints/agent_150000.pt
 PPO500K=logs/skrl/PPOv9/2026-07-01_17-33-25_ppo_v9_torch/checkpoints/agent_500000.pt

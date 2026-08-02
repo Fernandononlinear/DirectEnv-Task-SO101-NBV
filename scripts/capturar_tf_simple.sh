@@ -3,7 +3,7 @@
 # Script simple para capturar TFs a archivo
 # Uso: ./capturar_tf_simple.sh
 
-OUTPUT_FILE="/home/fondecyt/NBV/NBV_PPO/tf_captura.txt"
+OUTPUT_FILE="${NBV_ROOT:-$HOME/NBV/NBV_PPO}/tf_captura.txt"
 
 echo "=========================================" > $OUTPUT_FILE
 echo "CAPTURA DE TFS - $(date)" >> $OUTPUT_FILE

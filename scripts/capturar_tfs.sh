@@ -3,7 +3,7 @@
 # Script para capturar TFs de ROS2 a archivo
 # Uso: ./capturar_tfs.sh
 
-OUTPUT_DIR="/home/fondecyt/NBV/NBV_PPO"
+OUTPUT_DIR="${NBV_ROOT:-$HOME/NBV/NBV_PPO}"
 TF_FILE="$OUTPUT_DIR/tf_dinamico.txt"
 TF_STATIC_FILE="$OUTPUT_DIR/tf_estatico.txt"
 ALL_TF_FILE="$OUTPUT_DIR/todos_los_tfs.txt"
