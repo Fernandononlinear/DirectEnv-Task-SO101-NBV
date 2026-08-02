@@ -36,8 +36,8 @@ SCAN_WAIT=3.0           # segundos de espera tras cada movimiento (LiDAR integra
 LIDAR_TOPIC="/nbv/plant_pointcloud"     # topic donde publica el LiDAR físico
 # ─────────────────────────────────────────────────────────────────────────────
 
-WORKSPACE_OCTREE="/home/fondecyt/workspaces/octree/active-vision/install/setup.bash"
-WORKSPACE_ROS2="/home/fondecyt/ros2_ws/install/setup.bash"
+WORKSPACE_OCTREE="${NBV_OCTREE_WS:-$HOME/workspaces/octree/active-vision}/install/setup.bash"
+WORKSPACE_ROS2="${NBV_ARM_WS:-$HOME/ros2_ws}/install/setup.bash"
 NBV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 POLICY_ONNX="$NBV_ROOT/data/deploy/policy.onnx"
 

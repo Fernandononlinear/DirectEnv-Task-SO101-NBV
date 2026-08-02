@@ -18,7 +18,10 @@ import struct
 
 import numpy as np
 
-MODEL_DIR = '/home/fondecyt/Documents/pointtransform/Pointcept'
+# NBV_POINTCEPT_DIR = clon de Pointcept con el experimento PTv3 entrenado.
+MODEL_DIR = os.environ.get(
+    "NBV_POINTCEPT_DIR", os.path.expanduser("~/Documents/pointtransform/Pointcept")
+)
 CFG_PATH  = 'exp/crops3d_maize/semseg-pt-v3-4c-xyz-nbv-w2/config.py'
 WEIGHT    = 'exp/crops3d_maize/semseg-pt-v3-4c-xyz-nbv-w2/model/model_best.pth'
 GRID_SIZE = 0.01

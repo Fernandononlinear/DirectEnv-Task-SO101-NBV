@@ -530,8 +530,12 @@ class NBVController:
             print(f"[GetRLE] Proxy no encontrado: {proxy_path}")
             return
 
-        ws_lib  = ("/home/fondecyt/workspaces/octree/active-vision/install"
-                   "/semantic_octomap_interfaces/lib")
+        octree_ws = os.environ.get(
+            "NBV_OCTREE_WS", os.path.expanduser("~/workspaces/octree/active-vision")
+        )
+        ws_lib  = os.path.join(
+            octree_ws, "install", "semantic_octomap_interfaces", "lib"
+        )
         ws_site = ws_lib + "/python3.12/site-packages"
         env = os.environ.copy()
         env["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"

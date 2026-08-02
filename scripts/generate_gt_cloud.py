@@ -23,7 +23,7 @@ import os
 import shutil
 import numpy as np
 
-USD_PATH = "/home/fondecyt/Documents/Modelos_isaaclab/maize_corn_plant.usd"
+USD_PATH = os.environ.get("NBV_MAIZE_USD", os.path.expanduser("~/Documents/Modelos_isaaclab/maize_corn_plant.usd"))
 PLANT_OFFSET = np.array([0.0, 3.5, 0.0], dtype=np.float64)  # traslación al frame sim
 
 # Rotación: cuaternión (w=0.7071, x=0.7071, y=0, z=0) = 90° alrededor del eje X

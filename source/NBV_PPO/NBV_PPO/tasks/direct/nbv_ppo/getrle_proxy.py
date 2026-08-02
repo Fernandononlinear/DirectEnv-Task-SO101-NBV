@@ -34,8 +34,12 @@ sys.path = [p for p in sys.path if not any(m in p for m in _ISAACLAB_MARKERS)]
 import numpy as np
 
 # --- workspace paths (must match colcon install layout) ---
-_WS_LIB  = ("/home/fondecyt/workspaces/octree/active-vision/install"
-             "/semantic_octomap_interfaces/lib")
+# NBV_OCTREE_WS = raíz del workspace colcon donde vive semantic_octomap_ros2
+# (fork de AIRLab-POLIMI/active-vision). Ver README → "Dependencias externas".
+_OCTREE_WS = os.environ.get(
+    "NBV_OCTREE_WS", os.path.expanduser("~/workspaces/octree/active-vision")
+)
+_WS_LIB  = os.path.join(_OCTREE_WS, "install", "semantic_octomap_interfaces", "lib")
 _WS_SITE = _WS_LIB + "/python3.12/site-packages"
 
 if _WS_SITE not in sys.path:

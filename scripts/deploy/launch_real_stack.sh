@@ -72,7 +72,7 @@ EXT_XYZ="0.01 0.1 0.1"           # x y z [m]
 # ─────────────────────────────────────────────────────────────────────────────
 
 NBV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PYCEPT="$HOME/anaconda3/envs/pointcept/bin/python3"
+PYCEPT="${NBV_POINTCEPT_ENV:-$HOME/anaconda3/envs/pointcept}/bin/python3"
 POLICY="data/deploy/policy.onnx"
 
 if [ ! -f "$NBV_ROOT/$POLICY" ]; then
@@ -85,8 +85,8 @@ fi
 # SIN el CYCLONEDDS_URI de interop con Isaac (ese era solo para el twin).
 DDS="export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; export ROS_DOMAIN_ID=0"
 ROS='source /opt/ros/jazzy/setup.bash'
-WA="source $HOME/ros2_ws/install/setup.bash"
-WO="source $HOME/workspaces/octree/active-vision/install/setup.bash"
+WA="source ${NBV_ARM_WS:-$HOME/ros2_ws}/install/setup.bash"
+WO="source ${NBV_OCTREE_WS:-$HOME/workspaces/octree/active-vision}/install/setup.bash"
 RVIZ_ENV="export DISPLAY=${DISPLAY:-:0}; unset SESSION_MANAGER; export QT_QPA_PLATFORM=xcb"
 
 # ── Comandos por ventana ─────────────────────────────────────────────────────
@@ -127,7 +127,7 @@ num_envs:=1 use_ptv3_node:=false world_frame_id:=base_link resolution:=0.003 rvi
 
 # 6) Marcador de la planta en RViz (/plant_marker, base_link) = DÓNDE colocar la
 #    planta física. Usa el STL real; si no existe, cae a un cilindro.
-PLANT_MESH="$HOME/planta_imprimible.stl"
+PLANT_MESH="${NBV_PLANT_MESH:-$HOME/planta_imprimible.stl}"
 if [ -f "$PLANT_MESH" ]; then
     MARKER_ARGS="--mesh file://$PLANT_MESH --mesh_scale 0.001"
 else

@@ -247,8 +247,13 @@ class NbvPpoEnv(DirectRLEnv):
                     _os.path.dirname(_os.path.abspath(__file__)),
                     "getrle_proxy.py"
                 )
-                _ws_lib = ("/home/fondecyt/workspaces/octree/active-vision/install"
-                           "/semantic_octomap_interfaces/lib")
+                _octree_ws = _os.environ.get(
+                    "NBV_OCTREE_WS",
+                    _os.path.expanduser("~/workspaces/octree/active-vision"),
+                )
+                _ws_lib = _os.path.join(
+                    _octree_ws, "install", "semantic_octomap_interfaces", "lib"
+                )
                 # Build a clean environment: start from a minimal base so
                 # Isaac Lab's PYTHONPATH (numpy/3.11 kit packages) does NOT
                 # leak into the system Python 3.12 subprocess.
@@ -315,14 +320,18 @@ class NbvPpoEnv(DirectRLEnv):
                     _os.path.dirname(_os.path.abspath(__file__)),
                     "semantic_seg_proxy.py"
                 )
-                _conda_python = '/home/fondecyt/anaconda3/envs/pointcept/bin/python'
+                _conda_prefix = _os.environ.get(
+                    "NBV_POINTCEPT_ENV",
+                    _os.path.expanduser("~/anaconda3/envs/pointcept"),
+                )
+                _conda_python = _os.path.join(_conda_prefix, "bin", "python")
                 # Minimal env: NO ROS2, NO Isaac paths — just conda pointcept
                 _seg_env = {
                     "HOME":  _os.environ.get("HOME", ""),
                     "USER":  _os.environ.get("USER", ""),
-                    "PATH":  f"/home/fondecyt/anaconda3/envs/pointcept/bin:/usr/bin:/bin",
+                    "PATH":  f"{_conda_prefix}/bin:/usr/bin:/bin",
                     "LANG":  _os.environ.get("LANG", "en_US.UTF-8"),
-                    "CONDA_PREFIX": "/home/fondecyt/anaconda3/envs/pointcept",
+                    "CONDA_PREFIX": _conda_prefix,
                 }
                 self._seg_proc = _sp.Popen(
                     [_conda_python, _seg_script],

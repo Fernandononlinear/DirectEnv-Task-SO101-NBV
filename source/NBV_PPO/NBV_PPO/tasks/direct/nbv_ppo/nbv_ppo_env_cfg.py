@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 
+import os as _os
+
 import gymnasium as _gym
 
 from isaaclab.envs import DirectRLEnvCfg
@@ -19,10 +21,33 @@ import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
 
 
+# ── Rutas configurables por entorno ─────────────────────────────────────────
+# Los assets pesados (USD del maíz, dataset procedural) no caben en el repo.
+# Se resuelven por variable de entorno para que otra instalación no tenga que
+# editar este fichero. Los defaults apuntan al layout usado en los experimentos.
+_REPO_ROOT = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), *[".."] * 6))
+
+NBV_MAIZE_USD = _os.environ.get(
+    "NBV_MAIZE_USD",
+    _os.path.expanduser("~/Documents/Modelos_isaaclab/maize_corn_plant.usd"),
+)
+"""USD de la planta de maíz de referencia. Ver docs/ASSETS.md."""
+
+NBV_GT_CLOUD = _os.environ.get(
+    "NBV_GT_CLOUD", _os.path.join(_REPO_ROOT, "data", "ground_truth_cloud.npy")
+)
+"""Nube ground-truth para la métrica de cobertura (versionada en data/)."""
+
+NBV_MAIZE_DATASET = _os.environ.get(
+    "NBV_MAIZE_DATASET", _os.path.expanduser("~/maize_dataset_100")
+)
+"""Dataset de 100 plantas procedurales para domain randomization."""
+
+
 maiz = RigidObjectCfg(
     prim_path="/World/envs/env_.*/Maiz",
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/home/fondecyt/Documents/Modelos_isaaclab/maize_corn_plant.usd",
+        usd_path=NBV_MAIZE_USD,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             rigid_body_enabled=True,
             kinematic_enabled=True
@@ -129,14 +154,14 @@ class NbvPpoEnvCfg(DirectRLEnvCfg):
     algo_name: str = "PPO"
 
     # Ground-truth coverage — point cloud based (estándar de literatura NBV)
-    gt_cloud_path        = "/home/fondecyt/NBV/NBV_PPO/data/ground_truth_cloud.npy"
+    gt_cloud_path        = NBV_GT_CLOUD
     coverage_delta       = 0.02   # umbral δ en metros (coincide con ρ del GT deduplicado)
     f1_success_threshold = 0.97   # episodio exitoso al alcanzar 97% coverage
 
     # ── Domain Randomization ──────────────────────────────────────────────── #
     use_domain_randomization: bool = False
     """Randomiza la planta en cada episodio entre 100 modelos procedurales."""
-    dataset_path: str            = "/home/fondecyt/maize_dataset_100"
+    dataset_path: str            = NBV_MAIZE_DATASET
     """Carpeta con maize_XXXX.usd y maize_XXXX_gt.npy (100 plantas)."""
     plant_yaw_randomization: bool = False
     """Aplica yaw aleatorio [0, 2π) a la planta activa en cada reset."""

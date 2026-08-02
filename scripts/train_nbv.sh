@@ -25,7 +25,7 @@ case $ALG in
     ;;
 esac
 
-ISAACLAB_SH="/home/fondecyt/IsaacLab/isaaclab.sh"
+ISAACLAB_SH="${ISAACLAB_PATH:-$HOME/IsaacLab}/isaaclab.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "[train_nbv] Algoritmo: $ALGO  |  Tarea: $TASK"
