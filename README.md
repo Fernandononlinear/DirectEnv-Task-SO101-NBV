@@ -36,7 +36,6 @@ This repository contains **everything needed to reproduce both the simulation an
   - [4. Simulation: evaluation](#4-simulation-evaluation)
   - [5. Real robot: deployment](#5-real-robot-deployment)
 - [Configuration reference](#configuration-reference)
-- [Key engineering problems solved](#key-engineering-problems-solved)
 - [Citation](#citation)
 - [License and credits](#license-and-credits)
 
@@ -473,20 +472,6 @@ Every path is resolved from an environment variable, with the layout of the orig
 | `NBV_GT_CLOUD` | `data/ground_truth_cloud.npy` | Ground-truth cloud for the coverage metric |
 | `NBV_PLANT_MESH` | `~/planta_imprimible.stl` | Printed plant mesh (RViz marker only) |
 | `RMW_IMPLEMENTATION` | — | **must** be `rmw_cyclonedds_cpp` |
-
----
-
-## Key engineering problems solved
-
-| Problem | Solution |
-|---|---|
-| Isaac (Py3.11) ↔ ROS2 Jazzy (Py3.12) ABI conflict | Subprocess bridges with a binary stdin/stdout protocol (`getrle_proxy.py`) |
-| FastDDS corrupts `geometry_msgs/Point[]` on Jazzy | Force `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` |
-| A continuous deterministic actor cannot learn a discrete viewpoint index | The reward depends only on `argmax(a)`, which is non-differentiable, so the gradient never reaches the winning index — the reported policies are PPO (categorical) and DDQN (value-based). A DDPG task is still registered for reference. |
-| CUDA OOM when the observation grew to 3456 | Replay buffer reduced 50 k → 15 k |
-| Sim cylinder (R = 2 m) vs real arm reach (R ≈ 0.45 m) | Nearest-reachable-config mapper; wide-FOV LiDAR tolerates the gap |
-| Octree freeze during long runs | Padded `rgb_f32`; `MultiThreadedExecutor` with separate callback groups |
-| Sim/real divergence in the perception stack | The real bring-up reuses the *same* URDF, bridge, PTv3 and octree as the digital twin — only the source of `/joint_states` and the cloud changes |
 
 ---
 
